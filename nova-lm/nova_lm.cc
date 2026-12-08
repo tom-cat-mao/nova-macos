@@ -118,13 +118,20 @@
 #include <chrono>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
 
+#include "tree_lm_iface.h"
+#ifndef NOVA_LM_ANE_ONLY
 #include "tree_lm.h"
+#endif
+#if defined(__APPLE__) && defined(NOVA_LM_HAS_ANE)
+#include "ane_tree_lm.h"
+#endif
 
 namespace nova_lm {
 
@@ -238,7 +245,7 @@ static vector<size_t> syllable_lens(const string &key) {
 // Model shared by all sessions --------------------------------------------
 
 struct Model {
-  TreeLM lm;
+  std::unique_ptr<ITreeLM> lm;
   std::unordered_map<char32_t, int> vocab;  // single-character tokens
   int cls = 101, unk = 100;
   std::unordered_map<string, vector<std::pair<int, char32_t>>> allowed;  // code -> (token, char)
@@ -300,6 +307,11 @@ static void log_line(const string &line) {
   out << stamp << frac << '\t' << line << '\n';
 }
 
+static bool file_exists(const string &file) {
+  struct stat st;
+  return !file.empty() && ::stat(file.c_str(), &st) == 0;
+}
+
 static string resolve(const string &file) {
 #ifdef _WIN32
   if (file.empty() || rime::path(file).is_absolute()) return file;
@@ -309,9 +321,17 @@ static string resolve(const string &file) {
   auto &deployer = rime::Service::instance().deployer();
   for (const auto &dir : {deployer.user_data_dir, deployer.shared_data_dir}) {
     auto p = dir / file;
-    if (std::ifstream(p.string()).good()) return p.string();
+    if (file_exists(p.string())) return p.string();
   }
   return "";
+}
+
+static string resolve_ane_model(const string &file, const string &model_path) {
+  string resolved = resolve(file);
+  if (file_exists(resolved)) return resolved;
+  size_t slash = model_path.find_last_of("/\\");
+  string sibling = (slash == string::npos ? "" : model_path.substr(0, slash + 1)) + "gpt2_ane.mlpackage";
+  return file_exists(sibling) ? sibling : "";
 }
 
 // The packaged app keeps the ggml CPU backends in a nova-lm folder next to this plugin.
@@ -332,7 +352,8 @@ static std::atomic<bool> g_want_ent{false};
 static bool g_loaded_ent = false;  // the wish g_loaded_from was loaded with
 
 static std::shared_ptr<Model> load_model(const string &model_path, const string &charmap_path, const string &rare_path,
-                                         const string &lexicon_path, int threads, int cap, bool want_ent) {
+                                         const string &lexicon_path, int threads, int cap, bool want_ent,
+                                         const string &backend, const string &ane_model_path) {
   auto m = std::make_shared<Model>();
   string line;
   if (!lexicon_path.empty()) {
@@ -367,8 +388,42 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
     m->reading[f[0] + f[1]] = (float)std::log(share);
     if (share < rare_share) m->rare[f[0]] += decode(f[1]);
   }
-  if (!m->lm.load(model_path, threads, cap, backend_dir(), want_ent, true)) return nullptr;
-  const auto &toks = m->lm.tokens();
+#if defined(__APPLE__) && defined(NOVA_LM_HAS_ANE)
+  auto load_ane = [&] {
+    if (!file_exists(ane_model_path)) return false;
+    auto lm = std::make_unique<AneTreeLM>();
+    if (!lm->load(ane_model_path, threads, cap, "", want_ent, true)) return false;
+    m->lm = std::move(lm);
+    return true;
+  };
+#endif
+#ifndef NOVA_LM_ANE_ONLY
+  auto load_cpu = [&] {
+    auto lm = std::make_unique<TreeLM>();
+    if (!lm->load(model_path, threads, cap, backend_dir(), want_ent, true)) return false;
+    m->lm = std::move(lm);
+    return true;
+  };
+#endif
+  bool loaded = false;
+  if (backend == "ane") {
+#if defined(__APPLE__) && defined(NOVA_LM_HAS_ANE)
+    loaded = load_ane();
+#endif
+  } else if (backend == "cpu") {
+#ifndef NOVA_LM_ANE_ONLY
+    loaded = load_cpu();
+#endif
+  } else {
+#if defined(__APPLE__) && defined(NOVA_LM_HAS_ANE) && (defined(__arm64__) || defined(__aarch64__))
+    loaded = load_ane();
+#endif
+#ifndef NOVA_LM_ANE_ONLY
+    if (!loaded) loaded = load_cpu();
+#endif
+  }
+  if (!loaded) return nullptr;
+  const auto &toks = m->lm->vocab();
   for (int i = 0; i < (int)toks.size(); i++) {
     u32string t = decode(toks[i]);
     if (toks[i] == "[CLS]") m->cls = i;
@@ -392,20 +447,23 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
 // After `nova_lm/entity` is switched and redeployed, the model is loaded again in the background, with or without the
 // entity head; the old one serves until then.
 static std::shared_ptr<Model> model(const string &model_path, const string &charmap_path, const string &rare_path,
-                                    const string &lexicon_path, int threads) {
+                                    const string &lexicon_path, int threads, const string &backend,
+                                    const string &ane_model_path) {
   std::lock_guard<std::mutex> lock(g_mutex);
   const bool want_ent = g_want_ent.load();
   if (g_loading || model_path.empty() || charmap_path.empty()) return g_model;
-  // one attempt per path and wish, so a broken file is not reloaded on every key
-  if (g_loaded_from == model_path ? g_loaded_ent == want_ent : g_model != nullptr) return g_model;
+  const string load_key = model_path + "\n" + backend + "\n" + ane_model_path;
+  // one attempt per configuration and wish, so a broken file is not reloaded on every key
+  if (g_loaded_from == load_key ? g_loaded_ent == want_ent : g_model != nullptr) return g_model;
   g_loading = true;
-  g_loaded_from = model_path;
+  g_loaded_from = load_key;
   g_loaded_ent = want_ent;
   std::thread([=] {
     auto t0 = std::chrono::steady_clock::now();
-    auto m = load_model(model_path, charmap_path, rare_path, lexicon_path, threads, 2048, want_ent);
+    auto m = load_model(model_path, charmap_path, rare_path, lexicon_path, threads, 2048, want_ent, backend, ane_model_path);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    log_line(string(m ? "load ok " : "load FAILED ") + model_path + " " + std::to_string((int)ms) + "ms");
+    log_line(string(m ? "load ok " : "load FAILED ") + model_path + " backend=" + backend + " " +
+             std::to_string((int)ms) + "ms");
     std::lock_guard<std::mutex> lock(g_mutex);
     if (m || !g_model) g_model = m;  // a failed reload keeps the model that works
     g_loading = false;
@@ -423,6 +481,8 @@ class NovaLmFilter : public rime::Filter {
       config->GetBool("nova_lm/enabled", &enabled_);
       config->GetBool("nova_lm/debug", &debug_);
       config->GetString("nova_lm/model", &model_file_);
+      config->GetString("nova_lm/backend", &backend_);
+      config->GetString("nova_lm/ane_model", &ane_model_file_);
       config->GetString("nova_lm/charmap", &charmap_file_);
       config->GetString("nova_lm/rare", &rare_file_);
       config->GetDouble("nova_lm/tau", &tau_);
@@ -457,12 +517,14 @@ class NovaLmFilter : public rime::Filter {
       }
     }
     if (!enabled_) return;
+    if (backend_ != "auto" && backend_ != "ane" && backend_ != "cpu") backend_ = "auto";
     model_file_ = resolve(model_file_);
+    ane_model_file_ = resolve_ane_model(ane_model_file_, model_file_);
     charmap_file_ = resolve(charmap_file_);
     rare_file_ = resolve(rare_file_);
     lexicon_file_ = resolve(lexicon_file_);
     g_want_ent = entity_;
-    model(model_file_, charmap_file_, rare_file_, lexicon_file_, threads_);
+    model(model_file_, charmap_file_, rare_file_, lexicon_file_, threads_, backend_, ane_model_file_);
     if (ready()) announce(engine_->context());
     commit_ =engine_->context()->commit_notifier().connect([this](rime::Context *ctx) {
       // Orange blocks committed unchanged stay out of the context: a wrong word there makes GPT-2
@@ -556,12 +618,12 @@ class NovaLmFilter : public rime::Filter {
         };
         bool ok = add_all();
         if (!ok) {
-          m->lm.truncate((int)context_.size());
+          m->lm->truncate((int)context_.size());
           reset_tree();
           ok = add_all();
         }
         if (ok) {
-          m->lm.flush();
+          m->lm->flush();
           struct Ranked { size_t idx; double sc; };
           vector<Ranked> ranked;
           ranked.reserve(taken.size());
@@ -751,10 +813,10 @@ class NovaLmFilter : public rime::Filter {
     size_t from = history_.size() > (size_t)context_chars_ ? history_.size() - context_chars_ : 0;
     for (size_t i = from; i < history_.size(); i++) want.push_back(token(m, history_[i]));
     if (m.owner == this && want == context_) return;
-    m.lm.truncate(0);
+    m.lm->truncate(0);
     int parent = -1;
-    for (int t : want) parent = m.lm.add(parent, t);
-    m.lm.flush();
+    for (int t : want) parent = m.lm->add(parent, t);
+    m.lm->flush();
     m.owner = this;
     context_ = want;
     tail_ = parent;
@@ -774,7 +836,7 @@ class NovaLmFilter : public rime::Filter {
     if (it != prefixes_.end()) return it->second;
     int parent = node(m, prefix.substr(0, prefix.size() - 1));
     if (parent < 0) return -1;
-    int id = m.lm.add(parent, token(m, prefix.back()));
+    int id = m.lm->add(parent, token(m, prefix.back()));
     if (id >= 0) prefixes_.emplace(prefix, id);
     return id;
   }
@@ -800,7 +862,7 @@ class NovaLmFilter : public rime::Filter {
     float total = 0;
     for (size_t k = 0; k < s.size(); k++) {
       int tok = token(m, s[k]);
-      float lp = m.lm.logp(node(m, s.substr(0, k)), tok);
+      float lp = m.lm->logp(node(m, s.substr(0, k)), tok);
       bool in_word = words && k < words->size() && (*words)[k] == s[k];
       bool unseen = tok == m.unk && is_han(s[k]) && !in_word;
       bool typed = keys && k < keys->size() && !in_word && (*keys)[k].size() == 2;  // not chosen by the user
@@ -838,11 +900,11 @@ class NovaLmFilter : public rime::Filter {
       return true;
     };
     if (!add()) {  // tree full: keep the context, start the prefixes over
-      m.lm.truncate((int)context_.size());
+      m.lm->truncate((int)context_.size());
       reset_tree();
       if (!add()) return;
     }
-    m.lm.flush();
+    m.lm->flush();
     const char *dump_path = getenv("NOVA_FIX_DUMP");
     FILE *dump = dump_path ? fopen(dump_path, "a") : nullptr;
     for (size_t i = 0; i < fixes.size(); i++) {
@@ -877,7 +939,9 @@ class NovaLmFilter : public rime::Filter {
 
   // Code-constrained beam from the longest still-valid step to the end. Steps whose code (or
   // chosen character) has not changed since the last key are reused.
-  bool run_beam(Model &m, const vector<string> &keys, const vector<std::pair<int, char32_t>> &fixed) {
+  bool run_beam(Model &m, const vector<string> &keys, const vector<std::pair<int, char32_t>> &fixed,
+                const u32string *entity_sentence = nullptr, bool *entity_flushed = nullptr) {
+    if (entity_flushed) *entity_flushed = false;
     size_t step = 0;
     while (step < keys.size() && step < beam_keys_.size() && keys[step] == beam_keys_[step] && step + 1 < beams_.size())
       step++;
@@ -887,7 +951,10 @@ class NovaLmFilter : public rime::Filter {
     for (; step < keys.size(); step++) {
       for (const auto &b : beams_[step])
         if (node(m, b.text) < 0) return false;
-      m.lm.flush();
+      // The entity head's final leaf is independent of the beam nodes, so it can share this dispatch.
+      if (step + 1 == keys.size() && entity_sentence && node(m, *entity_sentence) >= 0 && entity_flushed)
+        *entity_flushed = true;
+      m.lm->flush();
       vector<std::pair<int, char32_t>> one;
       const vector<std::pair<int, char32_t>> *options = &one;
       if (fixed[step].second) {
@@ -904,7 +971,7 @@ class NovaLmFilter : public rime::Filter {
       for (const auto &b : beams_[step]) {
         int parent = node(m, b.text);
         for (const auto &[tok, c] : *options) {
-          float s = b.score + m.lm.logp(parent, tok);
+          float s = b.score + m.lm->logp(parent, tok);
           if (!fixed[step].second) s += reading_w_ * m.reading_lp(keys[step], c);
           if ((int)next.size() == beam_ && s <= next.back().score) continue;
           u32string text = b.text;
@@ -1094,7 +1161,7 @@ class NovaLmFilter : public rime::Filter {
   void resegment(Model &m, vector<Block> &blocks, const u32string &top, const std::function<double(Block &)> &assess) {
     if (blocks.size() < 2) return;
     vector<bool> head_cut;  // per character of top: a block starts here, by the segmentation head; empty = lexicon
-    if (m.lm.has_seg()) {
+    if (m.lm->has_seg()) {
       bool any_swapped = false;
       for (const auto &b : blocks) any_swapped = any_swapped || b.swapped;
       if (!any_swapped) return;
@@ -1106,8 +1173,8 @@ class NovaLmFilter : public rime::Filter {
         if (id < 0) ok = false;
         else chain.push_back(id);
       }
-      if (ok) m.lm.flush();
-      if (ok && m.lm.seg_probs(chain, &pr)) {
+      if (ok) m.lm->flush();
+      if (ok && m.lm->seg_probs(chain, &pr)) {
         head_cut.assign(top.size() + 1, true);
         for (size_t k = 1; k < top.size(); k++) head_cut[k] = pr[2 * k + 1] >= 0.5f;
       }
@@ -1289,7 +1356,7 @@ class NovaLmFilter : public rime::Filter {
       top += text;
       blocks.push_back(std::move(blk));
     }
-    if (blocks.empty() || top.size() + context_.size() + 2 > (size_t)m.lm.max_pos()) return false;
+    if (blocks.empty() || top.size() + context_.size() + 2 > (size_t)m.lm->max_pos()) return false;
     const u32string given = top;  // the tree's text, before anything here changes it
     // Short inputs (1-2 syllables) with no left context are better served by the dictionary + userdb:
     // still score them for orange hints, but do not override the first choice. With context (text committed
@@ -1330,20 +1397,26 @@ class NovaLmFilter : public rime::Filter {
     }
 
     prepare(m);
+    const u32string *entity_sentence = entity_ && m.lm->has_ent() && !sentences.empty() ? &sentences.front() : nullptr;
+    bool entity_flushed = false;
     for (int attempt = 0;; attempt++) {
       size_t step = 0;
       while (step < keys.size() && step < beam_keys_.size() && keys[step] == beam_keys_[step] && step + 1 < beams_.size())
         step++;
-      bool ok = add_all(m, sentences, std::min(step, beams_.size() - 1)) && run_beam(m, keys, fixed);
+      entity_flushed = false;
+      bool ok = add_all(m, sentences, std::min(step, beams_.size() - 1)) &&
+                run_beam(m, keys, fixed, entity_sentence, &entity_flushed);
       if (ok) break;
       if (attempt) return false;
-      m.lm.truncate((int)context_.size());  // tree full: keep the context, start the prefixes over
+      m.lm->truncate((int)context_.size());  // tree full: keep the context, start the prefixes over
       reset_tree();
     }
-    // The entity head reads the first sentence whole, so its last node goes into this flush too. Without room in the
-    // tree the head is skipped on this key (see below); the orange marks and repicks go on.
-    if (entity_ && m.lm.has_ent() && !sentences.empty()) node(m, sentences.front());
-    m.lm.flush();
+    // Normally run_beam fused the entity sentence's one new leaf into its final dispatch. A fully reused beam has no
+    // final dispatch, so flush here instead. Without room in the tree the head is skipped below; scoring continues.
+    if (!entity_flushed) {
+      if (entity_sentence) node(m, *entity_sentence);
+      m.lm->flush();
+    }
 
     // Sentence scores: decoder sentences and full-length beam sentences, without duplicates.
     std::unordered_map<u32string, float> scored;
@@ -1442,7 +1515,7 @@ class NovaLmFilter : public rime::Filter {
     // Person and place names, see the header: the entity head tags the final first sentence, and a name that
     // two or more blocks share is made one block.
     int ent_merged = 0, ent_split = 0;
-    const bool entity_on = entity_ && m.lm.has_ent();
+    const bool entity_on = entity_ && m.lm->has_ent();
     double ent_flush_ms = 0;
     auto ent_t0 = std::chrono::steady_clock::now();
     if (entity_on && blocks.size() > 1) {
@@ -1454,9 +1527,9 @@ class NovaLmFilter : public rime::Filter {
         if (id < 0) ok = false;
         else chain.push_back(id);
       }
-      if (ok) m.lm.flush();
+      if (ok) m.lm->flush();
       ent_flush_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ent_t0).count();
-      ok = ok && m.lm.ent_probs(chain, &pr);
+      ok = ok && m.lm->ent_probs(chain, &pr);
       if (ok) {
         if (const char *dump_path = debug_ ? getenv("NOVA_ENT_DUMP") : nullptr) {
           if (FILE *dump = fopen(dump_path, "a")) {
@@ -1560,7 +1633,7 @@ class NovaLmFilter : public rime::Filter {
     }
     dbg << " flags=";  // what the panel gets, block by block
     for (size_t i = 0; i < blocks.size(); i++) dbg << (i ? "," : "") << blocks[i].fields[0];
-    dbg << " swaps=" << swaps_ << " recut=" << resegments_ << " tau=" << (int)(1000 * tau_) << "e-3 from=" << beam_from_ << "/" << keys.size() << " nodes=" << m.lm.size() << " sentences=" << scored.size();
+    dbg << " swaps=" << swaps_ << " recut=" << resegments_ << " tau=" << (int)(1000 * tau_) << "e-3 from=" << beam_from_ << "/" << keys.size() << " nodes=" << m.lm->size() << " sentences=" << scored.size();
     if (entity_on) dbg << " ents=" << ent_merged << "/" << ent_split << " ent_ms=" << ent_flush_ms << "+" << ent_ms - ent_flush_ms;
     for (auto &line : typo_lines) {
       rerank_typo(m, line);
@@ -1588,6 +1661,7 @@ class NovaLmFilter : public rime::Filter {
 
   bool enabled_ = false, debug_ = false;
   string model_file_ = "nova_lm/gpt2.gguf", charmap_file_ = "nova_lm/charmap.tsv", rare_file_ = "nova_rare.txt";
+  string backend_ = "auto", ane_model_file_ = "nova_lm/gpt2_ane.mlmodelc";
   string lexicon_file_ = "nova_lexicon.txt";  // same file nova_sentences.lua reads
   double tau_ = 0.075;
   int sentences_ = 5, beam_ = 5, threads_ = 4, context_chars_ = 30, context_timeout_ = 300;

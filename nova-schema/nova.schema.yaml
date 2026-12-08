@@ -188,6 +188,10 @@ nova_lm:
   # 词库和用户词库，照常标橙给备选）。有上文时照常重选：接着上文打的单字、双字，靠上文重选准得多。设成 0 或 1 恢复全部重选。
   repick_min_syllables: 3
   model: nova_lm/gpt2.gguf
+  # 推理后端：auto 在 Apple Silicon 上优先用 ANE，模型缺失或加载失败时回退 ggml CPU；也可固定为 ane 或 cpu。
+  backend: auto
+  # ANE 的 Core ML 模型；找不到 mlmodelc 时，也检查 gpt2.gguf 同目录的 gpt2_ane.mlpackage。
+  ane_model: nova_lm/gpt2_ane.mlmodelc
   charmap: nova_lm/charmap.tsv
   # 多音字每个读音的占比。占比不到文件首行 rare_share 的是冷僻读音（从 zòng、能 nài），重选不换成它们；
   # 其余读音按 reading_weight × ln(占比) 加进 GPT-2 的句子分，见 nova_lm.cc 的 score()。
