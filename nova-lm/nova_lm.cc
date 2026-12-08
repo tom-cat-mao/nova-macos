@@ -116,6 +116,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -125,6 +126,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "beam_policy.h"
 #include "tree_lm_iface.h"
 #ifndef NOVA_LM_ANE_ONLY
 #include "tree_lm.h"
@@ -266,6 +268,7 @@ struct Model {
   // decoder words with. Here it re-cuts blocks whose text GPT-2 changed, see resegment(). Empty without the file.
   std::unordered_map<u32string, uint32_t> lexicon;
   double lexicon_log_total = 0;
+  string backend;
   const void *owner = nullptr;  // filter whose tree is in the KV cache
 };
 
@@ -277,7 +280,7 @@ static string g_loaded_from;
 // Debug log: <user data dir>/nova_lm/debug.log, written only while nova_lm/debug.on exists, so it
 // can be switched on and off without redeploying. It holds what is typed (committed text, the
 // sentence being composed, every block's share), so it stays off by default. Kept under 4 MB:
-// the old log moves to debug.log.1.
+// the old log moves to debug.log.1 unless NOVA_LM_DEBUG_NO_ROTATE=1.
 static std::mutex g_log_mutex;
 
 static string log_dir() {
@@ -294,7 +297,9 @@ static void log_line(const string &line) {
   std::lock_guard<std::mutex> lock(g_log_mutex);
   string path = log_dir() + "/debug.log";
   struct stat st;
-  if (::stat(path.c_str(), &st) == 0 && st.st_size > (4 << 20)) ::rename(path.c_str(), (path + ".1").c_str());
+  const char *no_rotate = std::getenv("NOVA_LM_DEBUG_NO_ROTATE");
+  if ((!no_rotate || std::strcmp(no_rotate, "1") != 0) && ::stat(path.c_str(), &st) == 0 && st.st_size > (4 << 20))
+    ::rename(path.c_str(), (path + ".1").c_str());
   std::ofstream out(path, std::ios::app);
   if (!out) return;
   auto now = std::chrono::system_clock::now();
@@ -409,17 +414,23 @@ static std::shared_ptr<Model> load_model(const string &model_path, const string 
   if (backend == "ane") {
 #if defined(__APPLE__) && defined(NOVA_LM_HAS_ANE)
     loaded = load_ane();
+    if (loaded) m->backend = "ane";
 #endif
   } else if (backend == "cpu") {
 #ifndef NOVA_LM_ANE_ONLY
     loaded = load_cpu();
+    if (loaded) m->backend = "cpu";
 #endif
   } else {
 #if defined(__APPLE__) && defined(NOVA_LM_HAS_ANE) && (defined(__arm64__) || defined(__aarch64__))
     loaded = load_ane();
+    if (loaded) m->backend = "ane";
 #endif
 #ifndef NOVA_LM_ANE_ONLY
-    if (!loaded) loaded = load_cpu();
+    if (!loaded) {
+      loaded = load_cpu();
+      if (loaded) m->backend = "cpu";
+    }
 #endif
   }
   if (!loaded) return nullptr;
@@ -928,6 +939,10 @@ class NovaLmFilter : public rime::Filter {
   static constexpr float kTypoPerChar = 0.0f;  // nats per character, offsets length differences
   static float kTypoCost(char kind) { return kind == 'n' || kind == 's' ? 1.0f : 2.5f; }
 
+  int effective_beam(const Model &m) const {
+    return effective_beam_width(beam_, m.backend == "ane", m.lm->size(), m.lm->cap());
+  }
+
   // Adds every proper prefix of the sentences and the current beam; false when the tree is full.
   bool add_all(Model &m, const vector<u32string> &sentences, size_t step) {
     for (const auto &s : sentences)
@@ -950,6 +965,9 @@ class NovaLmFilter : public rime::Filter {
     beam_keys_.resize(step);
     beam_from_ = (int)step;
     for (; step < keys.size(); step++) {
+      int width = effective_beam(m);
+      trim_beam_step(beams_[step], width);
+      beam_eff_ = width;
       for (const auto &b : beams_[step])
         if (node(m, b.text) < 0) return false;
       // The entity head's final leaf is independent of the beam nodes, so it can share this dispatch.
@@ -974,12 +992,12 @@ class NovaLmFilter : public rime::Filter {
         for (const auto &[tok, c] : *options) {
           float s = b.score + m.lm->logp(parent, tok);
           if (!fixed[step].second) s += reading_w_ * m.reading_lp(keys[step], c);
-          if ((int)next.size() == beam_ && s <= next.back().score) continue;
+          if ((int)next.size() == width && s <= next.back().score) continue;
           u32string text = b.text;
           text.push_back(c);
           auto at = std::upper_bound(next.begin(), next.end(), s, [](float v, const Beam &x) { return v > x.score; });
           next.insert(at, {std::move(text), s});
-          if ((int)next.size() > beam_) next.pop_back();
+          if ((int)next.size() > width) next.pop_back();
         }
       }
       beams_.push_back(std::move(next));
@@ -1400,15 +1418,21 @@ class NovaLmFilter : public rime::Filter {
     prepare(m);
     const u32string *entity_sentence = entity_ && m.lm->has_ent() && !sentences.empty() ? &sentences.front() : nullptr;
     bool entity_flushed = false;
+    beam_resets_ = 0;
     for (int attempt = 0;; attempt++) {
       size_t step = 0;
       while (step < keys.size() && step < beam_keys_.size() && keys[step] == beam_keys_[step] && step + 1 < beams_.size())
         step++;
+      size_t beam_step = std::min(step, beams_.size() - 1);
+      int width = effective_beam(m);
+      trim_beam_step(beams_[beam_step], width);
+      beam_eff_ = width;
       entity_flushed = false;
-      bool ok = add_all(m, sentences, std::min(step, beams_.size() - 1)) &&
+      bool ok = add_all(m, sentences, beam_step) &&
                 run_beam(m, keys, fixed, entity_sentence, &entity_flushed);
       if (ok) break;
       if (attempt) return false;
+      beam_resets_++;
       m.lm->truncate((int)context_.size());  // tree full: keep the context, start the prefixes over
       reset_tree();
     }
@@ -1634,7 +1658,7 @@ class NovaLmFilter : public rime::Filter {
     }
     dbg << " flags=";  // what the panel gets, block by block
     for (size_t i = 0; i < blocks.size(); i++) dbg << (i ? "," : "") << blocks[i].fields[0];
-    dbg << " swaps=" << swaps_ << " recut=" << resegments_ << " tau=" << (int)(1000 * tau_) << "e-3 from=" << beam_from_ << "/" << keys.size() << " nodes=" << m.lm->size() << " sentences=" << scored.size();
+    dbg << " swaps=" << swaps_ << " recut=" << resegments_ << " tau=" << (int)(1000 * tau_) << "e-3 from=" << beam_from_ << "/" << keys.size() << " beam=" << beam_eff_ << "/" << beam_ << (beam_resets_ ? " reset=" + std::to_string(beam_resets_) : "") << " nodes=" << m.lm->size() << " sentences=" << scored.size();
     if (entity_on) dbg << " ents=" << ent_merged << "/" << ent_split << " ent_ms=" << ent_flush_ms << "+" << ent_ms - ent_flush_ms;
     for (auto &line : typo_lines) {
       rerank_typo(m, line);
@@ -1694,7 +1718,7 @@ class NovaLmFilter : public rime::Filter {
   bool retexted_ = false;  // this key's first sentence is not the tree's text
   static constexpr size_t kDeWindow = 3;  // a `de` syllable is open while it is one of the last three
   vector<int> context_;
-  int tail_ = -1, beam_from_ = 0;
+  int tail_ = -1, beam_from_ = 0, beam_eff_ = 0, beam_resets_ = 0;
   std::unordered_map<u32string, int> prefixes_;
   vector<vector<Beam>> beams_;
   vector<string> beam_keys_;

@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -25,9 +27,11 @@ constexpr int kHeads = 12;
 constexpr int kDim = 768;
 constexpr int kHeadDim = 64;
 constexpr int kMaxKV = 1024;
+constexpr int kMidKV = 512;
 constexpr int kShortKV = 256;
-constexpr std::array<int, 4> kBatch = {1, 24, 32, 64};
-constexpr std::array<int, 4> kKV = {256, 256, 1024, 256};
+constexpr int kBuckets = 5;
+constexpr std::array<int, kBuckets> kBatch = {1, 24, 32, 64, 32};
+constexpr std::array<int, kBuckets> kKV = {256, 256, 1024, 256, 512};
 
 using F16 = __fp16;
 
@@ -45,6 +49,21 @@ static MLMultiArray *MakeArray(std::initializer_list<NSInteger> dims, MLMultiArr
     fprintf(stderr, "AneTreeLM: MLMultiArray allocation failed: %s\n", ErrorText(error));
   }
   return array;
+}
+
+static MLMultiArray *MakeStridedView(MLMultiArray *parent, NSInteger kv) {
+  NSError *error = nil;
+  NSArray<NSNumber *> *shape = @[ @(kLayers), @(kHeads), @(kv), @(kHeadDim) ];
+  MLMultiArray *view = [[MLMultiArray alloc] initWithDataPointer:parent.dataPointer
+                                                           shape:shape
+                                                        dataType:MLMultiArrayDataTypeFloat16
+                                                         strides:parent.strides
+                                                     deallocator:nil
+                                                           error:&error];
+  if (!view) {
+    fprintf(stderr, "AneTreeLM: MLMultiArray strided view failed: %s\n", ErrorText(error));
+  }
+  return view;
 }
 
 static bool HasShape(MLMultiArray *array, std::initializer_list<NSInteger> dims) {
@@ -163,6 +182,21 @@ static bool Product(size_t a, size_t b, size_t *out) {
 }  // namespace
 
 struct AneTreeLM::Impl {
+  void openTrace() {
+    const char *path = getenv("NOVA_ANE_TRACE");
+    if (!path || !*path) return;
+    trace_file_ = fopen(path, "w");
+    if (!trace_file_) {
+      fprintf(stderr, "AneTreeLM: cannot open trace file %s\n", path);
+      return;
+    }
+    fprintf(trace_file_, "done_before,pending,bucket,actual_n,elapsed_ms\n");
+  }
+
+  ~Impl() {
+    if (trace_file_) fclose(trace_file_);
+  }
+
   struct Head {
     int h = 0;
     int nout = 0;
@@ -280,8 +314,8 @@ struct AneTreeLM::Impl {
         return false;
       }
 
-      NSArray<NSString *> *names = @[ @"b0_n1_kv256", @"b1_n24_kv256", @"b2_n32_kv1024", @"b3_n64_kv256" ];
-      for (int i = 0; i < 4; i++) {
+      NSArray<NSString *> *names = @[ @"b0_n1_kv256", @"b1_n24_kv256", @"b2_n32_kv1024", @"b3_n64_kv256", @"b4_n32_kv512" ];
+      for (int i = 0; i < kBuckets; i++) {
         MLModelConfiguration *configuration = [[MLModelConfiguration alloc] init];
         configuration.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
         configuration.functionName = names[i];
@@ -306,14 +340,18 @@ struct AneTreeLM::Impl {
     for (MLMultiArray *array : {k256_, v256_, k512_, v512_})
       memset(array.dataPointer, 0, (size_t)array.count * sizeof(F16));
 
-    for (int i = 0; i < 4; i++) {
+    k512_view_ = MakeStridedView(k512_, kMidKV);
+    v512_view_ = MakeStridedView(v512_, kMidKV);
+    if (!k512_view_ || !v512_view_) return false;
+
+    for (int i = 0; i < kBuckets; i++) {
       const int n = kBatch[i], kv = kKV[i];
       tok_[i] = MakeArray({1, n}, MLMultiArrayDataTypeInt32);
       pos_[i] = MakeArray({1, n}, MLMultiArrayDataTypeInt32);
       mask_[i] = MakeArray({1, 1, n, kv + n}, MLMultiArrayDataTypeFloat16);
       if (!tok_[i] || !pos_[i] || !mask_[i]) return false;
-      MLMultiArray *k = i == 2 ? k512_ : k256_;
-      MLMultiArray *v = i == 2 ? v512_ : v256_;
+      MLMultiArray *k = i == 2 ? k512_ : (i == 4 ? k512_view_ : k256_);
+      MLMultiArray *v = i == 2 ? v512_ : (i == 4 ? v512_view_ : v256_);
       NSDictionary *inputs = @{
         @"tok" : [MLFeatureValue featureValueWithMultiArray:tok_[i]],
         @"pos" : [MLFeatureValue featureValueWithMultiArray:pos_[i]],
@@ -337,6 +375,7 @@ struct AneTreeLM::Impl {
     if (!loadAux(aux_path.string(), want_ent, want_seg) || !loadModel(path) || !allocateBuffers()) return false;
     cap_ = std::min(cap, kMaxKV);
     nodes_.reserve((size_t)cap_);
+    openTrace();
     return true;
   }
 
@@ -346,10 +385,12 @@ struct AneTreeLM::Impl {
       if (pending <= 24) return 1;
       return 3;
     }
+    if (done_ <= kMidKV) return 4;
     return 2;
   }
 
-  bool runChunk(int bucket_index, int c0, int n) {
+  bool runChunk(int bucket_index, int c0, int pending, int n) {
+    const auto trace_start = trace_file_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     @autoreleasepool {
       const int bn = kBatch[bucket_index], kv = kKV[bucket_index], columns = kv + bn;
       int32_t *tok = (int32_t *)tok_[bucket_index].dataPointer;
@@ -377,6 +418,7 @@ struct AneTreeLM::Impl {
                                                                              error:&error];
       if (!result) {
         fprintf(stderr, "AneTreeLM: prediction failed: %s\n", ErrorText(error));
+        traceRun(c0, pending, bucket_index, n, trace_start);
         return false;
       }
       MLMultiArray *h_final = Output(result, @"h_final");
@@ -387,6 +429,7 @@ struct AneTreeLM::Impl {
       if (!HasShape(h_final, {1, bn, D_}) || !HasShape(ent_x, {1, bn, D_}) || !HasShape(lse, {1, bn}) ||
           !HasShape(k_new, {L_, NH_, bn, kHeadDim}) || !HasShape(v_new, {L_, NH_, bn, kHeadDim})) {
         fprintf(stderr, "AneTreeLM: model returned unexpected output shapes\n");
+        traceRun(c0, pending, bucket_index, n, trace_start);
         return false;
       }
 
@@ -429,17 +472,25 @@ struct AneTreeLM::Impl {
         node.proj[0].clear();
         node.proj[1].clear();
       }
+      traceRun(c0, pending, bucket_index, n, trace_start);
       return true;
     }
   }
 
+  void traceRun(int c0, int pending, int bucket_index, int n, std::chrono::steady_clock::time_point start) {
+    if (!trace_file_) return;
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    fprintf(trace_file_, "%d,%d,%d,%d,%.3f\n", c0, pending, bucket_index, n, elapsed_ms);
+  }
+
   void flush() {
+    const int pending = (int)nodes_.size() - done_;
     while (done_ < (int)nodes_.size()) {
       const int c0 = done_;
-      const int pending = (int)nodes_.size() - c0;
-      const int selected = bucket(pending);
-      const int n = std::min(pending, kBatch[selected]);
-      if (!runChunk(selected, c0, n)) return;
+      const int remaining = (int)nodes_.size() - c0;
+      const int selected = bucket(remaining);
+      const int n = std::min(remaining, kBatch[selected]);
+      if (!runChunk(selected, c0, pending, n)) return;
       done_ = c0 + n;
     }
   }
@@ -489,12 +540,14 @@ struct AneTreeLM::Impl {
   std::vector<std::string> tokens_;
   std::vector<Node> nodes_;
 
-  MLModel *models_[4] = {nil, nil, nil, nil};
+  MLModel *models_[kBuckets] = {nil, nil, nil, nil, nil};
   MLMultiArray *k256_ = nil, *v256_ = nil, *k512_ = nil, *v512_ = nil;
-  MLMultiArray *tok_[4] = {nil, nil, nil, nil};
-  MLMultiArray *pos_[4] = {nil, nil, nil, nil};
-  MLMultiArray *mask_[4] = {nil, nil, nil, nil};
-  MLDictionaryFeatureProvider *providers_[4] = {nil, nil, nil, nil};
+  MLMultiArray *k512_view_ = nil, *v512_view_ = nil;
+  MLMultiArray *tok_[kBuckets] = {nil, nil, nil, nil, nil};
+  MLMultiArray *pos_[kBuckets] = {nil, nil, nil, nil, nil};
+  MLMultiArray *mask_[kBuckets] = {nil, nil, nil, nil, nil};
+  MLDictionaryFeatureProvider *providers_[kBuckets] = {nil, nil, nil, nil, nil};
+  FILE *trace_file_ = nullptr;
 };
 
 AneTreeLM::AneTreeLM() : impl_(new Impl) {}
@@ -521,6 +574,7 @@ bool AneTreeLM::seg_probs(const std::vector<int> &chain, std::vector<float> *out
   return impl_->probs(impl_->seg_, 1, chain, out);
 }
 int AneTreeLM::size() const { return (int)impl_->nodes_.size(); }
+int AneTreeLM::computed() const { return impl_->done_; }
 int AneTreeLM::max_pos() const { return impl_->npos_; }
 int AneTreeLM::cap() const { return impl_->cap_; }
 int AneTreeLM::dim() const { return impl_->D_; }

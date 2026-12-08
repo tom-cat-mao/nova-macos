@@ -33,6 +33,7 @@ class AneTreeLM : public ITreeLM {
   bool seg_probs(const std::vector<int> &chain, std::vector<float> *out) override;
 
   int size() const override;
+  int computed() const;
   int max_pos() const override;
   int cap() const override;
   int dim() const override;
