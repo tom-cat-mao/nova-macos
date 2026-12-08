@@ -265,7 +265,7 @@ struct AneTreeLM::Impl {
   }
 
   bool loadModel(const std::string &path) {
-    if (@available(macOS 12.0, *)) {
+    if (@available(macOS 15.0, *)) {
       NSError *error = nil;
       NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()] isDirectory:YES];
       NSString *extension = url.pathExtension.lowercaseString;
@@ -293,7 +293,7 @@ struct AneTreeLM::Impl {
       }
       return true;
     }
-    fprintf(stderr, "AneTreeLM: multi-function CoreML models require macOS 12 or newer\n");
+    fprintf(stderr, "AneTreeLM: multi-function CoreML models require macOS 15 or newer\n");
     return false;
   }
 

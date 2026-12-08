@@ -451,7 +451,7 @@ static std::shared_ptr<Model> model(const string &model_path, const string &char
                                     const string &ane_model_path) {
   std::lock_guard<std::mutex> lock(g_mutex);
   const bool want_ent = g_want_ent.load();
-  if (g_loading || model_path.empty() || charmap_path.empty()) return g_model;
+  if (g_loading || (model_path.empty() && ane_model_path.empty()) || charmap_path.empty()) return g_model;
   const string load_key = model_path + "\n" + backend + "\n" + ane_model_path;
   // one attempt per configuration and wish, so a broken file is not reloaded on every key
   if (g_loaded_from == load_key ? g_loaded_ent == want_ent : g_model != nullptr) return g_model;
@@ -462,7 +462,8 @@ static std::shared_ptr<Model> model(const string &model_path, const string &char
     auto t0 = std::chrono::steady_clock::now();
     auto m = load_model(model_path, charmap_path, rare_path, lexicon_path, threads, 2048, want_ent, backend, ane_model_path);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    log_line(string(m ? "load ok " : "load FAILED ") + model_path + " backend=" + backend + " " +
+    const string &logged_path = !ane_model_path.empty() ? ane_model_path : model_path;
+    log_line(string(m ? "load ok " : "load FAILED ") + logged_path + " backend=" + backend + " " +
              std::to_string((int)ms) + "ms");
     std::lock_guard<std::mutex> lock(g_mutex);
     if (m || !g_model) g_model = m;  // a failed reload keeps the model that works
