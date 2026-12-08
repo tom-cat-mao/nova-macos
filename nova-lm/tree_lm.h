@@ -15,6 +15,8 @@
 #include <ggml.h>
 #include <gguf.h>
 
+#include "tree_lm_iface.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -29,9 +31,9 @@ struct Head {
   bool ok = false;
 };
 
-class TreeLM {
+class TreeLM : public ITreeLM {
  public:
-  ~TreeLM() {
+  ~TreeLM() override {
     if (galloc_) ggml_gallocr_free(galloc_);
     for (auto *b : {kbuf_, wbuf_, rbuf_})
       if (b) ggml_backend_buffer_free(b);
@@ -44,7 +46,7 @@ class TreeLM {
   // backend_dir: where the ggml CPU backend libraries are (libggml-cpu-*.so); empty means
   // ggml's built-in search path.
   bool load(const std::string &path, int threads, int cap, const std::string &backend_dir = "", bool want_ent = false,
-            bool want_seg = false) {
+            bool want_seg = false) override {
     // The CPU backend runs on libomp, whose workers busy-wait 200 ms after each parallel region by default.
     // In an input method that burns several cores after every key. 0 is slower (a graph wakes
     // the workers many times); 5 ms keeps them warm within one key: 400 typed sentences give
@@ -182,12 +184,13 @@ class TreeLM {
     return true;
   }
 
+  const std::vector<std::string> &vocab() const override { return tokens_; }
   const std::vector<std::string> &tokens() const { return tokens_; }
-  bool has_ent() const { return ent_.ok; }
-  bool has_seg() const { return seg_.ok; }
-  bool ent_probs(const std::vector<int> &chain, std::vector<float> *out) { return probs(ent_, 0, chain, out); }
+  bool has_ent() const override { return ent_.ok; }
+  bool has_seg() const override { return seg_.ok; }
+  bool ent_probs(const std::vector<int> &chain, std::vector<float> *out) override { return probs(ent_, 0, chain, out); }
   // Segmentation head: out[2 * k + 1] is the chance that a block starts at character k (trained for k >= 1).
-  bool seg_probs(const std::vector<int> &chain, std::vector<float> *out) { return probs(seg_, 1, chain, out); }
+  bool seg_probs(const std::vector<int> &chain, std::vector<float> *out) override { return probs(seg_, 1, chain, out); }
 
   // A head (entity or segmentation). Per character k of a sentence (chain[k] = flushed node whose token is character k, so the
   // chain is the sentence's own prefixes): the residual stream after `nova.ent.layer` blocks, LayerNorm without
@@ -242,17 +245,20 @@ class TreeLM {
     }
     return true;
   }
-  int size() const { return (int)nodes_.size(); }
-  int max_pos() const { return npos_; }
+  int size() const override { return (int)nodes_.size(); }
+  int max_pos() const override { return npos_; }
+  int cap() const override { return cap_; }
+  int dim() const override { return D_; }
+  int n_layers() const override { return L_; }
 
   // Drop every node from `keep` on (their KV cells are reused).
-  void truncate(int keep) {
+  void truncate(int keep) override {
     nodes_.resize(keep);
     if (done_ > keep) done_ = keep;
   }
 
   // parent < 0 starts a root. Returns the node id, or -1 when the tree is full.
-  int add(int parent, int tok) {
+  int add(int parent, int tok) override {
     if ((int)nodes_.size() >= cap_) return -1;
     int pos = parent < 0 ? 0 : nodes_[parent].pos + 1;
     if (pos >= npos_) return -1;
@@ -261,7 +267,7 @@ class TreeLM {
   }
 
   // log p(tok | node and its ancestors). The node must be flushed.
-  float logp(int node, int tok) {
+  float logp(int node, int tok) const override {
     const Node &p = nodes_[node];
     const char *src = (const char *)wte_->data + (size_t)tok * wte_->nb[1];
     if (wte_->type == GGML_TYPE_F32) memcpy(row_.data(), src, D_ * sizeof(float));
@@ -278,7 +284,7 @@ class TreeLM {
   }
 
   // Run all nodes added since the last flush.
-  void flush() {
+  void flush() override {
     int c0 = done_, n = (int)nodes_.size() - c0, nkv = (int)nodes_.size();
     if (n <= 0) return;
     ggml_init_params cp{meta_.size(), meta_.data(), true};
@@ -413,7 +419,8 @@ class TreeLM {
   std::vector<Node> nodes_;
   std::vector<std::string> tokens_;
   std::vector<char> meta_;
-  std::vector<float> row_, ebuf_;
+  mutable std::vector<float> row_;
+  std::vector<float> ebuf_;
 };
 
 }  // namespace nova_lm
