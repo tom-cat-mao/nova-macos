@@ -372,7 +372,7 @@ def write_aux_bin(g: GGUFFile, meta: dict[str, int], out_path: Path) -> None:
 BUCKETS = [
     ("b0_n1_kv256", 1, 256),
     ("b1_n24_kv256", 24, 256),
-    ("b2_n32_kv512", 32, 512),
+    ("b2_n32_kv1024", 32, 1024),
     ("b3_n64_kv256", 64, 256),
 ]
 

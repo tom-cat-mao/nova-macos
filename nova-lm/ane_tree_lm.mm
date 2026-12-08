@@ -24,10 +24,10 @@ constexpr int kLayers = 12;
 constexpr int kHeads = 12;
 constexpr int kDim = 768;
 constexpr int kHeadDim = 64;
-constexpr int kMaxKV = 512;
+constexpr int kMaxKV = 1024;
 constexpr int kShortKV = 256;
 constexpr std::array<int, 4> kBatch = {1, 24, 32, 64};
-constexpr std::array<int, 4> kKV = {256, 256, 512, 256};
+constexpr std::array<int, 4> kKV = {256, 256, 1024, 256};
 
 using F16 = __fp16;
 
@@ -280,7 +280,7 @@ struct AneTreeLM::Impl {
         return false;
       }
 
-      NSArray<NSString *> *names = @[ @"b0_n1_kv256", @"b1_n24_kv256", @"b2_n32_kv512", @"b3_n64_kv256" ];
+      NSArray<NSString *> *names = @[ @"b0_n1_kv256", @"b1_n24_kv256", @"b2_n32_kv1024", @"b3_n64_kv256" ];
       for (int i = 0; i < 4; i++) {
         MLModelConfiguration *configuration = [[MLModelConfiguration alloc] init];
         configuration.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
