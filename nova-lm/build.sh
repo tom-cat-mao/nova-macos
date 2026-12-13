@@ -20,7 +20,7 @@ case "$BACKEND" in
 esac
 
 SOURCES=(nova_lm.cc)
-DEFINES=()
+DEFINES=(-DACCELERATE_NEW_LAPACK)
 COMPILE_FLAGS=()
 INCLUDES=(-I include -I "$ROOT/librime/src" -I "$ROOT/librime/include" -I "$BREW/include")
 LIBS=("$ROOT/lib/librime.1.dylib")
@@ -43,7 +43,7 @@ else
   LIBS+=(-L "$GGML_PREFIX/lib" -lggml -lggml-base)
 fi
 
-clang++ -O3 -std=c++17 -arch arm64 -dynamiclib -fPIC "${COMPILE_FLAGS[@]}" \
+clang++ -O3 -std=c++17 -arch arm64 -dynamiclib -fPIC ${COMPILE_FLAGS[@]+"${COMPILE_FLAGS[@]}"} \
   "${DEFINES[@]}" "${INCLUDES[@]}" \
   "${SOURCES[@]}" -o "$ROOT/lib/rime-plugins/librime-nova-lm.dylib" \
   -install_name @rpath/librime-nova-lm.dylib \
@@ -51,8 +51,11 @@ clang++ -O3 -std=c++17 -arch arm64 -dynamiclib -fPIC "${COMPILE_FLAGS[@]}" \
 echo "built $ROOT/lib/rime-plugins/librime-nova-lm.dylib ($BACKEND backend)"
 
 if [[ "$BACKEND" != ane ]]; then
-  # ggml picks its CPU backend at run time; the plugin looks for it in rime-plugins/nova-lm/.
+  # ggml picks its CPU/Metal backend at run time; the plugin looks for them in rime-plugins/nova-lm/.
   mkdir -p "$ROOT/lib/rime-plugins/nova-lm"
   cp "$GGML_PREFIX/libexec/"libggml-cpu-apple_m*.so "$ROOT/lib/rime-plugins/nova-lm/"
-  echo "copied ggml CPU backends to $ROOT/lib/rime-plugins/nova-lm/"
+  if [ -f "$GGML_PREFIX/libexec/libggml-metal.so" ]; then
+    cp "$GGML_PREFIX/libexec/libggml-metal.so" "$ROOT/lib/rime-plugins/nova-lm/"
+  fi
+  echo "copied ggml CPU/Metal backends to $ROOT/lib/rime-plugins/nova-lm/"
 fi

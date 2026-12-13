@@ -2,7 +2,7 @@
 -- Mac 和 Windows 都把小键盘报成 KP_* 键（KP_Decimal、KP_1 等），后面的处理器大多不认，
 -- 键就漏给了应用：打 www 再按小键盘 . 时，点直接插到光标处，组字框里还留着 www。
 -- 小键盘数字原来由 selector 当成选第几个候选，和主键盘数字（改词块）不一样，也一并换掉。
--- 没在输入时不拦，小键盘照旧直接打出数字和符号。
+-- 没在输入（没有输入，也没有标点暂存的前文）时不拦，小键盘照旧直接打出数字和符号。
 
 local MAP = {
     [0xffb0] = "0", [0xffb1] = "1", [0xffb2] = "2", [0xffb3] = "3", [0xffb4] = "4",
@@ -21,8 +21,12 @@ local function func(key, env)
     local name = MAP[key.keycode]
     if not name then return 2 end
     local ctx = env.engine.context
-    if not ctx:is_composing() or ctx:get_option("ascii_mode") then return 2 end
-    env.engine:process_key(KeyEvent(name))
+    -- 标点暂存：输入空了但还有暂存的前文，也算在输入中，小键盘 Enter 要和主键盘回车一样上屏（nova-windows#42）。
+    local composing = ctx.input ~= "" or (ctx:get_property("nova_pending_prefix") or "") ~= ""
+    if not composing or ctx:get_option("ascii_mode") then return 2 end
+    local handled = env.engine:process_key(KeyEvent(name))
+    -- 只剩暂存时，主键盘键没被处理会落到应用（数字先上屏暂存再打出数字）；小键盘照样，不吞掉。
+    if ctx.input == "" and not handled then return 2 end
     return 1
 end
 

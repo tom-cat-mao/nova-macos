@@ -11,12 +11,79 @@
 //
 
 import AppKit
+import UniformTypeIdentifiers
 
 enum NovaOptions {
   static let changed = Notification.Name("NovaOptionsChanged")
   private static let layoutKey = "NovaLayout"
   private static let chosenKey = "NovaLayoutChosen"
   private static let overviewModeKey = "NovaOverviewMode"
+  private static let addPhraseKeyCodeKey = "NovaAddPhraseKeyCode"
+  private static let addPhraseModifiersKey = "NovaAddPhraseModifiers"
+
+  /// 即时造短语快捷键（仅在预编辑态生效，可在设置页录制修改或清空禁用）。
+  struct AddPhraseHotkey: Equatable {
+    static let disabledCode: UInt16 = 0xFFFF
+    static let relevantMask: NSEvent.ModifierFlags = [.control, .option, .command, .shift]
+    static let defaultValue = AddPhraseHotkey(
+      keyCode: 35, // P
+      modifiers: NSEvent.ModifierFlags([.control, .option]).rawValue
+    )
+    static let disabled = AddPhraseHotkey(keyCode: disabledCode, modifiers: 0)
+
+    var keyCode: UInt16
+    var modifiers: UInt
+
+    var isEnabled: Bool {
+      keyCode != Self.disabledCode &&
+        !NSEvent.ModifierFlags(rawValue: modifiers).intersection([.control, .option, .command]).isEmpty
+    }
+
+    func matches(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+      guard isEnabled else { return false }
+      return self.keyCode == keyCode &&
+        modifiers.intersection(Self.relevantMask).rawValue ==
+          NSEvent.ModifierFlags(rawValue: self.modifiers).intersection(Self.relevantMask).rawValue
+    }
+
+    var displayString: String {
+      guard isEnabled else { return "已禁用" }
+      let flags = NSEvent.ModifierFlags(rawValue: modifiers)
+      var s = ""
+      if flags.contains(.control) { s += "⌃" }
+      if flags.contains(.option) { s += "⌥" }
+      if flags.contains(.shift) { s += "⇧" }
+      if flags.contains(.command) { s += "⌘" }
+      s += Self.keyName(keyCode)
+      return s
+    }
+
+    static func keyName(_ code: UInt16) -> String {
+      let map: [UInt16: String] = [
+        0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X", 8: "C", 9: "V",
+        11: "B", 12: "Q", 13: "W", 14: "E", 15: "R", 16: "Y", 17: "T", 18: "1", 19: "2",
+        20: "3", 21: "4", 22: "6", 23: "5", 24: "=", 25: "9", 26: "7", 27: "-", 28: "8",
+        29: "0", 30: "]", 31: "O", 32: "U", 33: "[", 34: "I", 35: "P", 37: "L", 38: "J",
+        39: "'", 40: "K", 41: ";", 42: "\\", 43: ",", 44: "/", 45: "N", 46: "M", 47: "."
+      ]
+      return map[code] ?? "Key(\(code))"
+    }
+  }
+
+  static var addPhraseHotkey: AddPhraseHotkey {
+    get {
+      let ud = UserDefaults.standard
+      guard ud.object(forKey: addPhraseKeyCodeKey) != nil else { return .defaultValue }
+      let code = UInt16(clamping: ud.integer(forKey: addPhraseKeyCodeKey))
+      let mods = UInt(bitPattern: ud.integer(forKey: addPhraseModifiersKey))
+      return AddPhraseHotkey(keyCode: code, modifiers: mods)
+    }
+    set {
+      let ud = UserDefaults.standard
+      ud.set(Int(newValue.keyCode), forKey: addPhraseKeyCodeKey)
+      ud.set(Int(bitPattern: newValue.modifiers), forKey: addPhraseModifiersKey)
+    }
+  }
 
   // 输入方式：双拼方案都是插件（NovaPluginStore，内置的和导入的），只列开着的和正在用的（「插件」页里开关）。
   // 全拼是 Nova 自己的，总列出来，排在自然码、小鹤、微软、搜狗后面。
@@ -91,8 +158,8 @@ enum NovaOptions {
 
   static var overviewMode: String {
     get {
-      let saved = UserDefaults.standard.string(forKey: overviewModeKey) ?? ""
-      return overviewModes.contains { $0.id == saved } ? saved : "auto"
+      // 备选展开策略已迁至插件市场（idle-reveal / last-word-alts），核心固定下发 auto，防止旧版残留幽灵配置。
+      return "auto"
     }
     set {
       UserDefaults.standard.set(newValue, forKey: overviewModeKey)
@@ -100,10 +167,14 @@ enum NovaOptions {
     }
   }
 
+  // 仍保留在本体设置界面的核心开关；已迁入插件市场的旧开关（sp_abbrev、last_alts、quanpin_partial、fuzzy_*）
+  // 统一固定下发 false，避免 1.0.5.5 升级用户残留界面无法关闭的幽灵开关。
+  private static let coreToggles: Set<String> = ["full_shape", "ascii_punct", "english"]
   // 没设过时默认开的开关。其余没设过就是关。
   private static let defaultOn: Set<String> = ["english"]
 
   static func toggle(_ id: String) -> Bool {
+    guard coreToggles.contains(id) else { return false }
     let key = "NovaOption.\(id)"
     guard UserDefaults.standard.object(forKey: key) != nil else { return defaultOn.contains(id) }
     return UserDefaults.standard.bool(forKey: key)
@@ -188,24 +259,48 @@ enum NovaOptions {
     let phraseDirs = store.usable("phrase").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     let keymapDirs = store.usable("keymap").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
     let algebraDirs = store.usable("algebra").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
+    let punctDirs = store.usable("punct").filter { store.isEnabled($0) }.map { $0.url.path + "/" }.joined(separator: "\n")
+    let activePrimary = store.usable("model").first { store.isEnabled($0) && $0.modelRole == "primary" }
+    let lmModel = activePrimary.map { $0.url.appendingPathComponent("model.gguf").path } ?? ""
+    let lmTau = activePrimary?.modelTau ?? ""
+    let lmRepickTau = activePrimary?.modelRepickTau ?? ""
+    let activeReranker = store.usable("model").first { store.isEnabled($0) && $0.modelRole == "reranker" }
+    let lmReranker = activeReranker.map { $0.url.appendingPathComponent("model.gguf").path } ?? ""
+    let lmRerankerWeight = activeReranker?.modelRerankerWeight ?? ""
+    let userRoot = SquirrelApp.userDir
+    if !hookDirs.isEmpty {
+      try? FileManager.default.createDirectory(at: userRoot.appendingPathComponent("plugin_data", isDirectory: true),
+                                               withIntermediateDirectories: true)
+      try? FileManager.default.createDirectory(at: userRoot.appendingPathComponent("plugin_settings", isDirectory: true),
+                                               withIntermediateDirectories: true)
+    }
     return [("nova_layout", current), ("nova_layout_type", layoutType),
             ("nova_layout_dir", current == "zrm" || current == quanpin.id ? "" : dir),
+            ("nova_user_lua_dir", userRoot.path + "/"),
             ("nova_dicts", dictDirs),
             ("nova_hooks", hookDirs),
             ("nova_phrases_dirs", phraseDirs),
             ("nova_keymap_dirs", keymapDirs),
             ("nova_algebra_dirs", algebraDirs),
+            ("nova_punct_dirs", punctDirs),
+            ("nova_lm_model", lmModel),
+            ("nova_lm_tau", lmTau),
+            ("nova_lm_repick_tau", lmRepickTau),
+            ("nova_lm_reranker", lmReranker),
+            ("nova_lm_reranker_weight", lmRerankerWeight),
             ("nova_overview_mode", overviewMode),
+            ("nova_lm_input_style", inputStyle),
+            ("nova_lm_auto_fix", String(autoFixChars)),
             ("nova_plugins_gen", String(NovaPluginStore.generation))]
   }
 }
 
-// 设置窗口：系统设置样式，顶上工具栏七个页签（NSTabViewController 的 toolbar 样式），全部显示，不收进「»」。
+// 设置窗口：系统设置样式，顶上工具栏六个页签（NSTabViewController 的 toolbar 样式），全部显示，不收进「»」。
 // 每一页只建一次（窗口第一次打开时全部建好），切页只是换显示的视图，不读文件、不重排别的页。
 // 窗口高度跟着当前页的内容走（NovaSettingsPane.refit 设 preferredContentSize，系统带动画改窗口，顶边不动），
 // 最高到屏幕可用高度，超出的在页内滚动。
 final class NovaSettingsWindow: NSObject, NSWindowDelegate {
-  enum Tab: Int, CaseIterable { case layout, options, appearance, plugins, help, advanced, about }
+  enum Tab: Int, CaseIterable { case layout, options, appearance, help, advanced, about }
 
   static let shared = NovaSettingsWindow()
   private(set) var window: NSWindow?
@@ -214,8 +309,7 @@ final class NovaSettingsWindow: NSObject, NSWindowDelegate {
 
   private static let items: [(tab: Tab, title: String, symbol: String)] = [
     (.layout, "输入方式", "keyboard"), (.options, "选项", "switch.2"), (.appearance, "外观", "paintpalette"),
-    (.plugins, "插件", "puzzlepiece.extension"), (.help, "使用说明", "questionmark.circle"),
-    (.advanced, "高级", "gearshape.2"), (.about, "关于", "info.circle")]
+    (.help, "使用说明", "questionmark.circle"), (.advanced, "高级", "gearshape.2"), (.about, "关于", "info.circle")]
 
   func show(tab: Tab = .layout) {
     let window = prepare(tab: tab)
@@ -261,8 +355,7 @@ final class NovaSettingsWindow: NSObject, NSWindowDelegate {
     let layoutPane = NovaLayoutPane(title: "输入方式")
     let panes: [Tab: NovaSettingsPane] = [
       .layout: layoutPane, .options: NovaOptionsPane(title: "选项"), .appearance: NovaAppearancePane(title: "外观"),
-      .plugins: NovaPluginsPane(title: "插件"), .help: NovaHelpPane(title: "使用说明"),
-      .advanced: NovaAdvancedPane(title: "高级"), .about: NovaAboutPane(title: "关于")]
+      .help: NovaHelpPane(title: "使用说明"), .advanced: NovaAdvancedPane(title: "高级"), .about: NovaAboutPane(title: "关于")]
     for item in Self.items { tabs.add(panes[item.tab]!, label: item.title, symbol: item.symbol) }
     let window = NSWindow(contentViewController: tabs)
     window.styleMask = [.titled, .closable, .miniaturizable]
@@ -314,8 +407,8 @@ private final class NovaLayoutPane: NovaSettingsPane {
     stack.addFullWidth(aux)
     stack.addFullWidth(NovaUI.separator())
     stack.addArrangedSubview(NovaUI.hstack([
-      NovaUI.button("管理插件…") { _ in NovaSettingsWindow.shared.select(.plugins) },
-      NovaUI.label("更多方案在「插件」页打开", color: .secondaryLabelColor)
+      NovaUI.button("打开插件中心…") { _ in NovaPluginsLauncher.open() },
+      NovaUI.label("更多方案与辅助码可在「Nova 插件中心」在线安装", color: .secondaryLabelColor)
     ]))
     aux.onResize = { [weak self] in self?.refit() }
     reloadLayouts()
@@ -381,41 +474,32 @@ private final class NovaLayoutPane: NovaSettingsPane {
 // MARK: - 选项
 
 private final class NovaOptionsPane: NovaSettingsPane {
+  private static let coreToggleIDs: Set<String> = ["full_shape", "ascii_punct", "english"]
   private var boxes = [(id: String, button: NSButton)]()
-  private let overviewPopup = NSPopUpButton(frame: .zero, pullsDown: false)
   private let frontend = NovaFrontendSection()
+  private let inputStyle = NovaInputStyleSection()
   private var observer: NSObjectProtocol?
 
   override func build() {
-    overviewPopup.onAction { control in
-      if let id = (control as? NSPopUpButton)?.selectedItem?.representedObject as? String,
-         id != NovaOptions.overviewMode {
-        NovaOptions.overviewMode = id
-      }
-    }
-    for mode in NovaOptions.overviewModes {
-      overviewPopup.addItem(withTitle: mode.name)
-      overviewPopup.lastItem?.representedObject = mode.id
-    }
-
-    for toggle in NovaOptions.toggles where !NovaOptions.isFuzzy(toggle.id) {
+    for toggle in NovaOptions.toggles where Self.coreToggleIDs.contains(toggle.id) {
       let id = toggle.id
       let box = NovaUI.checkbox(toggle.name) { NovaOptions.setToggle(id, $0) }
       stack.addArrangedSubview(box)
       boxes.append((id, box))
     }
-    stack.addArrangedSubview(NovaUI.hstack([NovaUI.fixedWidth(NovaUI.label("自动展开备选"), 190),
-                                            NovaUI.fixedWidth(overviewPopup, 220)], alignment: .centerY))
+    stack.addFullWidth(NovaUI.separator())
+    stack.addFullWidth(inputStyle)
+    inputStyle.onResize = { [weak self] in self?.refit() }
     stack.addFullWidth(NovaUI.separator())
     stack.addFullWidth(frontend)
     stack.addArrangedSubview(NovaUI.label("中英切换：单按 Shift。", color: .secondaryLabelColor))
     stack.addFullWidth(NovaUI.separator())
-    stack.addArrangedSubview(NovaUI.headline("键位与模糊音"))
+    stack.addArrangedSubview(NovaUI.headline("扩展与插件"))
     stack.addArrangedSubview(NovaUI.wrapping(
-      "方言模糊音与候选光标键位（如 Vim 键位）可在「插件」页按需启用。",
+      "双拼简拼、邻键/顺序纠错、模糊音、五笔/小众双拼、更多辅助码、键位与模型等扩展均可在「Nova 插件中心」在线一键安装。",
       width: NovaUI.contentWidth, color: .secondaryLabelColor))
-    stack.addArrangedSubview(NovaUI.button("在插件页配置（方言模糊音 / Vim 键位）…") { _ in
-      NovaSettingsWindow.shared.select(.plugins)
+    stack.addArrangedSubview(NovaUI.button("打开插件中心…") { _ in
+      NovaPluginsLauncher.open()
     })
     refresh()
     observer = NotificationCenter.default.addObserver(forName: NovaOptions.changed, object: nil, queue: .main) { [weak self] _ in
@@ -430,11 +514,8 @@ private final class NovaOptionsPane: NovaSettingsPane {
 
   private func refresh() {
     for box in boxes { box.button.state = NovaOptions.toggle(box.id) ? .on : .off }
-    let mode = NovaOptions.overviewMode
-    if let index = NovaOptions.overviewModes.firstIndex(where: { $0.id == mode }) {
-      overviewPopup.selectItem(at: index)
-    }
     frontend.refresh()
+    inputStyle.refresh()
   }
 }
 
@@ -444,15 +525,16 @@ private final class NovaHelpPane: NovaSettingsPane {
   private let sections: [(String, [(String, String)])] = [
     ("打字", [
       ("整句", "连着打，空格整句上屏。输入框里是首选整句，面板里是原始字母。"),
-      ("没打完的音节", "全拼在设置 → 选项打开「全拼补全」后，可以只打一半：m、muq、zhon 都出候选，空格直接上屏补全结果。"),
-      ("双拼简拼", "双拼在设置 → 选项打开「双拼简拼」后，单打一个声母也出字：l 出「了」，小鹤 iifjl 出「吃饭了」。再打一个键就变回完整音节。"),
-      ("模糊音", "全拼支持平翘舌、前后鼻音、n/l、f/h、r/l，在设置 → 选项里可以打开。"),
+      ("整句输入风格", "设置 → 选项里选。「一边输一边选」（默认）：模型照样看整句，但后面接着打字时只自动改最近几个字（「自动改字范围」，默认 2 个字），更早的字不再变，模型有不同看法时只标橙；「输入完再选」：每按一个键模型都可以改整句。"),
+      ("没打完的字母", "末尾没打完的音节先不参与整句，前面的词不会跟着闪；打完再一起算。"),
+      ("双拼简拼", "插件中心装「双拼简拼」：只打声母也出词（wm 出「我们」），放在备选里，首选不变。装「双拼简拼混输」：声母可以直接混在整句里打（小鹤：avwm 出「按照我们」，句末 tadcl 出「他到了」）。装「双拼单键出字」：只打一个字母也出字（a 出「啊」）。"),
+      ("模糊音", "插件中心装「普通话常见模糊音」「南方模糊音」或「川渝模糊音」：平翘舌、前后鼻音、n/l 互通，川渝版另有 f/h。全拼和所有双拼都能用。"),
       ("中英切换", "单按 Shift。以大写字母开头直接打英文。"),
       ("邮箱、网址", "照常打 abc@qq.com、www.x.cn，整段原样上屏。")
     ]),
     ("改错", [
-      ("橙色、紫色的词", "紫色是 Nova 替你改过的词，橙色多是打错了键。备选在下面，按数字改；; 等于 1。"),
-      ("最后一个词的备选", "在设置 → 选项打开「始终列出最后一个词的备选」后，正在打的最后一个词下面总有备选，数字键选它；这时橙色、紫色的词不再列备选，按 Tab 移过去改。"),
+      ("橙色、紫色的词", "紫色是 Nova 结合上下文改过的词；橙色是没把握的词，多是打错了键，或在「一边输一边选」下模型对已显示的字有了不同看法。备选在下面，按数字改；; 等于 1。"),
+      ("最后一个词的备选", "插件中心装「最后一个词常显备选」后，正在打的最后一个词下面一直列出同音词，按数字键直接换，不用先按 Tab。"),
       ("移到某个词", "←/→ 逐个字母，⌥←/⌥→ 按音节跳，Tab 往后跳一个词，Shift+Tab 往前。焦点词是黄底。这些键可以在「选项」里换。"),
       ("换焦点词", "↓/↑ 换成下一个、上一个备选；-/= 或滚轮翻页。"),
       ("切分错了", "焦点词上按 [ 让出最后一个字给右边，按 ] 把右边第一个字并进来（可在「选项」里换成 , .）。"),
@@ -460,18 +542,17 @@ private final class NovaHelpPane: NovaSettingsPane {
       ("删掉学错的词", "焦点词上按 Shift+Delete 或 Control+K。")
     ]),
     ("快捷输入", [
-      ("日期、时间、星期", "orq、osj、oxq"),
-      ("表情", "obq"),
-      ("符号", "o 加类别名，如 ofh、osx、ojt；也可以打 /fh、/sx。")
+      ("日期、符号、表情", "插件中心安装「日期时间」「符号大全」「表情」后，打 orq 日期、ofh 符号、obq 表情；插件设置里可改成 / 引导（/rq、/fh）。"),
+      ("自定义短语", "设置 → 高级 →「自定义短语…」可直接增删（如邮箱、地址），保存后 2 秒内生效。")
     ]),
     ("辅助码", [
       ("筛同音字", "音节后面打两个大写字母（形码），在同音字里筛出想要的字；也可以先按 ` 再打两个小写字母。"),
       ("全拼也能用", "全拼打完整个音节再接辅助码：niRE、ni`re 都是「你」。双拼也一样。"),
-      ("换辅助码", "默认自然码形码，在「输入方式」页换。虎码、五笔、汉心等先在「插件」页打开，也可以导入别的。")
+      ("换辅助码", "默认自然码形码，在「输入方式」页换。虎码、五笔、汉心等可在插件中心一键安装启用。")
     ]),
-    ("插件", [
-      ("打开、关掉", "「插件」页里每个双拼方案、辅助码都有开关，打开的才出现在「输入方式」里。正在用的关不掉。"),
-      ("导入", "双击 .novaplugin 文件，或在「插件」页点「导入插件…」。插件只含码表，不带程序。")
+    ("插件与词库", [
+      ("插件中心", "可在插件中心浏览官方市场一键安装双拼方案、辅助码、模糊音、主题、词库与扩展，随时开关或卸载。"),
+      ("导入插件/词库", "在插件中心点「导入插件/词库…」或直接把文件拖进窗口，支持 Nova 插件包（.novaplugin），也支持直接转换导入：搜狗细胞词库（.scel）、Rime / 鼠须管 / 小狼毫词库（.dict.yaml）、以及通用文本词库（.tsv / .txt，每行「词条<Tab>空格全拼」）。导入后全拼与所有双拼通用。")
     ]),
     ("反馈问题", [
       ("导出日志", "设置 → 高级 →「导出日志」，桌面上会多一个「Nova-日志-日期.zip」，提 GitHub issue 时附上。"),
@@ -481,7 +562,7 @@ private final class NovaHelpPane: NovaSettingsPane {
     ]),
     ("颜色", [
       ("蓝", "有把握"),
-      ("橙", "没把握，多在打错键时出现"),
+      ("橙", "没把握：多是打错了键，或模型对已显示的字有不同看法"),
       ("紫", "Nova 结合上下文改过的词，值得看一眼"),
       ("绿", "你选过的词，还能再改"),
       ("黄底", "当前焦点")
@@ -491,10 +572,12 @@ private final class NovaHelpPane: NovaSettingsPane {
   override func build() {
     stack.spacing = 16
     // 使用引导：一步步带着打一遍（NovaGuideLauncher.swift）。
-    stack.addArrangedSubview(NovaUI.hstack([
-      NovaUI.button("使用引导…") { _ in NovaGuideLauncher.open() },
-      NovaUI.label("跟着例子亲手打一遍：整句、改错、辅助码、符号。", color: .secondaryLabelColor)
-    ]))
+    if NovaGuideLauncher.enabled {
+      stack.addArrangedSubview(NovaUI.hstack([
+        NovaUI.button("使用引导…") { _ in NovaGuideLauncher.open() },
+        NovaUI.label("跟着例子亲手打一遍：整句、改错、辅助码、符号。", color: .secondaryLabelColor)
+      ]))
+    }
     let nameWidth: CGFloat = 110, gap: CGFloat = 12
     for section in sections {
       let rows = section.1.map { row in
@@ -509,19 +592,44 @@ private final class NovaHelpPane: NovaSettingsPane {
 // MARK: - 高级
 
 private final class NovaAdvancedPane: NovaSettingsPane {
+  private let phraseMessage = NovaUI.wrapping("", width: NovaUI.contentWidth - 32, color: .secondaryLabelColor)
+  private let hotkeyRecorder = NovaHotkeyRecorderButton()
   private let exportMessage = NovaUI.wrapping("", width: NovaUI.contentWidth - 32, color: .labelColor, selectable: true)
 
   override func build() {
     stack.spacing = 16
     let textWidth = NovaUI.contentWidth - 32
+    phraseMessage.isHidden = true
+    hotkeyRecorder.onChange = { hotkey in
+      NovaOptions.addPhraseHotkey = hotkey
+    }
+    let clearHotkey = NovaUI.button("禁用") { [weak self] _ in
+      NovaOptions.addPhraseHotkey = .disabled
+      self?.hotkeyRecorder.updateTitle()
+    }
+    let resetHotkey = NovaUI.button("恢复默认") { [weak self] _ in
+      NovaOptions.addPhraseHotkey = .defaultValue
+      self?.hotkeyRecorder.updateTitle()
+    }
     stack.addFullWidth(group("自定义", [
-      NovaUI.wrapping("设置文件夹里的 nova.custom.yaml 可以覆盖方案的任何设置，nova_phrases.txt 是自定义短语。改完点「重新加载设置」。",
+      NovaUI.wrapping("打字未上屏时按下方快捷键，可一键把当前首选词存为自定义短语；也可点「导入短语文件…」批量导入，或点「自定义短语…」管理。",
                       width: textWidth),
+      NovaUI.hstack([
+        NovaUI.label("即时造短语快捷键："),
+        hotkeyRecorder,
+        clearHotkey,
+        resetHotkey
+      ]),
+      NovaUI.hstack([
+        NovaUI.button("自定义短语…") { [weak self] _ in self?.openPhrasesEditor() },
+        NovaUI.button("导入短语文件…") { [weak self] _ in self?.importPhrasesFile() }
+      ]),
       NovaUI.hstack([
         NovaUI.button("打开设置文件夹") { _ in NSWorkspace.shared.open(SquirrelApp.userDir) },
         NovaUI.button("重新加载设置") { _ in NSApp.squirrelAppDelegate.deploy() },
         NovaUI.button("打开日志") { _ in NSWorkspace.shared.open(SquirrelApp.logDir) }
-      ])
+      ]),
+      phraseMessage
     ]))
     let export = NovaUI.button("导出日志") { [weak self] _ in self?.exportLogs() }
     exportMessage.isHidden = true
@@ -534,9 +642,38 @@ private final class NovaAdvancedPane: NovaSettingsPane {
   }
 
   override func willOpen() {
+    hotkeyRecorder.updateTitle()
+    phraseMessage.stringValue = ""
+    phraseMessage.isHidden = true
     exportMessage.stringValue = ""
     exportMessage.isHidden = true
     super.willOpen()
+  }
+
+  private func openPhrasesEditor() {
+    let url = SquirrelApp.userDir.appendingPathComponent("nova_phrases.txt")
+    let editor = NovaPhrasesEditor(fileURL: url)
+    if let savedCount = editor.runModal(parent: view.window) {
+      phraseMessage.textColor = .secondaryLabelColor
+      phraseMessage.stringValue = "已保存 \(savedCount) 条自定义短语（2 秒内自动生效，无需重新加载）。"
+      phraseMessage.isHidden = false
+      refit()
+    }
+  }
+
+  private func importPhrasesFile() {
+    guard let src = NovaPhraseFileImporter.chooseFile(parent: view.window) else { return }
+    let target = SquirrelApp.userDir.appendingPathComponent("nova_phrases.txt")
+    do {
+      let res = try NovaPhraseFileImporter.importFile(src, into: target)
+      phraseMessage.textColor = .secondaryLabelColor
+      phraseMessage.stringValue = "已导入 \(res.added) 条短语（跳过 \(res.skipped) 条重复或无效），现有共 \(res.total) 条（2 秒内自动生效，无需重新加载）。"
+    } catch {
+      phraseMessage.textColor = .systemRed
+      phraseMessage.stringValue = "导入失败：\(error.localizedDescription)"
+    }
+    phraseMessage.isHidden = false
+    refit()
   }
 
   private func group(_ title: String, _ views: [NSView]) -> NSBox {
@@ -644,5 +781,624 @@ private final class NovaAboutPane: NovaSettingsPane {
 
   private func row(_ item: (name: String, url: String, note: String)) -> NSView {
     NovaUI.hstack([NovaUI.fixedWidth(NovaUI.link(item.name, item.url), 230), NovaUI.label(item.note, color: .secondaryLabelColor)])
+  }
+}
+
+// MARK: - 自定义短语编辑器（读写用户目录 nova_phrases.txt）
+
+private enum NovaPhraseFileImporter {
+  static let maxFileBytes = 10 * 1024 * 1024
+
+  enum ImportError: LocalizedError {
+    case tooLarge
+    case unreadableEncoding
+    case emptyValidEntries
+
+    var errorDescription: String? {
+      switch self {
+      case .tooLarge: return "短语文件不能超过 10 MB。"
+      case .unreadableEncoding: return "无法识别文件编码（支持 UTF-8 / UTF-16 / GB18030）。"
+      case .emptyValidEntries: return "未解析出有效短语（支持「短语<Tab>编码」「编码<Tab>短语」「编码=短语」）。"
+      }
+    }
+  }
+
+  static func isASCIILetters(_ s: String) -> Bool {
+    !s.isEmpty && s.unicodeScalars.allSatisfy { $0.value >= 97 && $0.value <= 122 }
+  }
+
+  static func isASCIIDigits(_ s: String) -> Bool {
+    !s.isEmpty && s.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+  }
+
+  static func sanitizeText(_ s: String) -> String {
+    s.replacingOccurrences(of: "\t", with: " ")
+      .replacingOccurrences(of: "\r", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func decodeText(from url: URL) throws -> String {
+    let vals = try url.resourceValues(forKeys: [.fileSizeKey])
+    if let size = vals.fileSize, size > maxFileBytes {
+      throw ImportError.tooLarge
+    }
+    let data = try Data(contentsOf: url)
+    if data.count > maxFileBytes {
+      throw ImportError.tooLarge
+    }
+    var decoded: String?
+    if data.starts(with: [0xFF, 0xFE]) {
+      decoded = String(data: data, encoding: .utf16LittleEndian)
+    } else if data.starts(with: [0xFE, 0xFF]) {
+      decoded = String(data: data, encoding: .utf16BigEndian)
+    } else if let u8 = String(data: data, encoding: .utf8) {
+      decoded = u8
+    } else {
+      let gb = CFStringConvertEncodingToNSStringEncoding(
+        CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+      )
+      decoded = String(data: data, encoding: String.Encoding(rawValue: gb))
+    }
+    guard var text = decoded else {
+      throw ImportError.unreadableEncoding
+    }
+    if text.hasPrefix("\u{FEFF}") {
+      text.removeFirst()
+    }
+    return text
+  }
+
+  static func parseLines(_ raw: String) -> (entries: [NovaPhrasesEditor.Entry], skipped: Int) {
+    var out: [NovaPhrasesEditor.Entry] = []
+    var skipped = 0
+    for rawLine in raw.components(separatedBy: .newlines) {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
+        continue
+      }
+      if rawLine.contains("\t") {
+        let cols = rawLine.split(separator: "\t", omittingEmptySubsequences: false)
+        if cols.count >= 2 {
+          let c0 = String(cols[0])
+          let c1 = String(cols[1])
+          let c1Code = c1.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          let c0Text = sanitizeText(c0)
+          if isASCIILetters(c1Code) && !c0Text.isEmpty {
+            out.append(.init(code: c1Code, text: c0Text))
+            continue
+          }
+          let c0Code = c0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          let c1Text = sanitizeText(c1)
+          if isASCIILetters(c0Code) && !c1Text.isEmpty {
+            out.append(.init(code: c0Code, text: c1Text))
+            continue
+          }
+        }
+        skipped += 1
+        continue
+      }
+      if let eq = trimmed.firstIndex(of: "=") {
+        let lhs = trimmed[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhs = sanitizeText(String(trimmed[trimmed.index(after: eq)...]))
+        let codeRaw: String
+        if let comma = lhs.firstIndex(of: ",") {
+          let idxPart = String(lhs[lhs.index(after: comma)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+          if isASCIIDigits(idxPart) {
+            codeRaw = String(lhs[..<comma]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          } else {
+            codeRaw = ""
+          }
+        } else {
+          codeRaw = String(lhs).lowercased()
+        }
+        if isASCIILetters(codeRaw) && !rhs.isEmpty {
+          out.append(.init(code: codeRaw, text: rhs))
+          continue
+        }
+      }
+      skipped += 1
+    }
+    return (out, skipped)
+  }
+
+  static func merge(_ incoming: [NovaPhrasesEditor.Entry], into target: inout [NovaPhrasesEditor.Entry]) -> (added: Int, duplicates: Int) {
+    struct Key: Hashable {
+      let code: String
+      let text: String
+    }
+    var seen = Set(target.map { Key(code: $0.code, text: $0.text) })
+    var added = 0
+    var duplicates = 0
+    for entry in incoming {
+      let key = Key(code: entry.code, text: entry.text)
+      if seen.insert(key).inserted {
+        target.append(entry)
+        added += 1
+      } else {
+        duplicates += 1
+      }
+    }
+    return (added, duplicates)
+  }
+
+  static func chooseFile(parent: NSWindow?) -> URL? {
+    _ = parent
+    let panel = NSOpenPanel()
+    panel.title = "选择自定义短语文件"
+    panel.prompt = "导入"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    var types: [UTType] = [.plainText, .tabSeparatedText]
+    if let iniType = UTType(filenameExtension: "ini") {
+      types.append(iniType)
+    }
+    panel.allowedContentTypes = types
+    return panel.runModal() == .OK ? panel.url : nil
+  }
+
+  static func importFile(_ sourceURL: URL, into targetURL: URL) throws -> (added: Int, skipped: Int, total: Int) {
+    let raw = try decodeText(from: sourceURL)
+    let parsed = parseLines(raw)
+    guard !parsed.entries.isEmpty else {
+      throw ImportError.emptyValidEntries
+    }
+    let editor = NovaPhrasesEditor(fileURL: targetURL)
+    let result = editor.appendUnique(parsed.entries)
+    try editor.save()
+    return (result.added, parsed.skipped + result.duplicates, editor.entryCount)
+  }
+}
+
+private final class NovaPhrasesEditor: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+  struct Entry {
+    var code: String
+    var text: String
+  }
+
+  private let fileURL: URL
+  private var headerComments: [String] = []
+  private var entries: [Entry] = []
+  private var savedCount: Int?
+
+  private let tableView = NSTableView()
+  private let codeField = NSTextField()
+  private let textField = NSTextField()
+  private let statusLabel = NSTextField(labelWithString: "")
+  private let deleteButton = NSButton(title: "删除选中", target: nil, action: nil)
+  private let emptyLabel = NSTextField(labelWithString: "还没有自定义短语，在下方输入编码和内容点「添加」即可。")
+
+  init(fileURL: URL) {
+    self.fileURL = fileURL
+    super.init()
+    load()
+  }
+
+  private func load() {
+    guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
+    var seenEntry = false
+    for line in raw.components(separatedBy: .newlines) {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty { continue }
+      if trimmed.hasPrefix("#") {
+        if !seenEntry { headerComments.append(line) }
+        continue
+      }
+      let parts = line.split(separator: "\t", omittingEmptySubsequences: false)
+      guard parts.count >= 2 else { continue }
+      let text = String(parts[0])
+      let code = String(parts[1]).trimmingCharacters(in: .whitespaces)
+      if !text.isEmpty && !code.isEmpty {
+        seenEntry = true
+        entries.append(Entry(code: code, text: text))
+      }
+    }
+  }
+
+  var entryCount: Int { entries.count }
+
+  func appendUnique(_ incoming: [Entry]) -> (added: Int, duplicates: Int) {
+    NovaPhraseFileImporter.merge(incoming, into: &entries)
+  }
+
+  fileprivate func save() throws {
+    try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    var lines = headerComments
+    if lines.isEmpty {
+      lines.append("# Nova 自定义短语：每行「文字<Tab>编码」（编码仅限小写字母），保存后 2 秒内自动生效。")
+    }
+    for e in entries {
+      lines.append("\(e.text)\t\(e.code)")
+    }
+    let content = lines.joined(separator: "\n") + "\n"
+    let tmp = fileURL.appendingPathExtension("tmp")
+    try content.write(to: tmp, atomically: true, encoding: .utf8)
+    _ = try? FileManager.default.replaceItemAt(fileURL, withItemAt: tmp)
+    if FileManager.default.fileExists(atPath: tmp.path) {
+      try? FileManager.default.removeItem(at: fileURL)
+      try FileManager.default.moveItem(at: tmp, to: fileURL)
+    }
+  }
+
+  func runModal(parent: NSWindow?) -> Int? {
+    let win = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 540, height: 390),
+      styleMask: [.titled, .closable],
+      backing: .buffered,
+      defer: false
+    )
+    win.title = "自定义短语（nova_phrases.txt）"
+
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 390))
+    win.contentView = root
+
+    let hint = NSTextField(labelWithString: "整串输入正好等于编码时短语排第一位；编码仅限小写英文字母（如 yx、dz、dh）。")
+    hint.font = .systemFont(ofSize: 12)
+    hint.textColor = .secondaryLabelColor
+    hint.frame = NSRect(x: 16, y: 356, width: 508, height: 18)
+    root.addSubview(hint)
+
+    let colCode = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("code"))
+    colCode.title = "编码"
+    colCode.width = 110
+    let colText = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("text"))
+    colText.title = "短语内容"
+    colText.width = 380
+    tableView.addTableColumn(colCode)
+    tableView.addTableColumn(colText)
+    tableView.usesAlternatingRowBackgroundColors = true
+    tableView.rowHeight = 22
+    tableView.dataSource = self
+    tableView.delegate = self
+
+    let scroll = NSScrollView(frame: NSRect(x: 16, y: 128, width: 508, height: 218))
+    scroll.hasVerticalScroller = true
+    scroll.borderType = .bezelBorder
+    scroll.documentView = tableView
+    root.addSubview(scroll)
+
+    emptyLabel.font = .systemFont(ofSize: 12)
+    emptyLabel.textColor = .tertiaryLabelColor
+    emptyLabel.alignment = .center
+    emptyLabel.frame = NSRect(x: 32, y: 222, width: 476, height: 20)
+    root.addSubview(emptyLabel)
+
+    codeField.placeholderString = "编码（如 yx）"
+    codeField.frame = NSRect(x: 16, y: 88, width: 120, height: 24)
+    root.addSubview(codeField)
+
+    textField.placeholderString = "短语内容（如 my@email.com）"
+    textField.frame = NSRect(x: 144, y: 88, width: 292, height: 24)
+    root.addSubview(textField)
+
+    let addButton = NSButton(title: "添加", target: self, action: #selector(onAdd))
+    addButton.bezelStyle = .rounded
+    addButton.frame = NSRect(x: 444, y: 86, width: 80, height: 28)
+    root.addSubview(addButton)
+
+    statusLabel.font = .systemFont(ofSize: 11.5)
+    statusLabel.textColor = .systemRed
+    statusLabel.frame = NSRect(x: 16, y: 58, width: 508, height: 18)
+    root.addSubview(statusLabel)
+
+    deleteButton.bezelStyle = .rounded
+    deleteButton.target = self
+    deleteButton.action = #selector(onDelete)
+    deleteButton.frame = NSRect(x: 16, y: 16, width: 96, height: 28)
+    root.addSubview(deleteButton)
+
+    let importButton = NSButton(title: "导入文件…", target: self, action: #selector(onImport))
+    importButton.bezelStyle = .rounded
+    importButton.frame = NSRect(x: 120, y: 16, width: 96, height: 28)
+    root.addSubview(importButton)
+
+    let cancelButton = NSButton(title: "取消", target: self, action: #selector(onCancel))
+    cancelButton.bezelStyle = .rounded
+    cancelButton.keyEquivalent = "\u{1b}"
+    cancelButton.frame = NSRect(x: 356, y: 16, width: 80, height: 28)
+    root.addSubview(cancelButton)
+
+    let saveButton = NSButton(title: "保存", target: self, action: #selector(onSave))
+    saveButton.bezelStyle = .rounded
+    saveButton.keyEquivalent = "\r"
+    saveButton.frame = NSRect(x: 444, y: 16, width: 80, height: 28)
+    root.addSubview(saveButton)
+
+    refreshUI()
+    if let parent {
+      let pf = parent.frame
+      win.setFrameOrigin(NSPoint(x: pf.midX - 270, y: pf.midY - 195))
+    } else {
+      win.center()
+    }
+    NSApp.runModal(for: win)
+    win.orderOut(nil)
+    return savedCount
+  }
+
+  private func refreshUI() {
+    tableView.reloadData()
+    emptyLabel.isHidden = !entries.isEmpty
+    deleteButton.isEnabled = tableView.selectedRow >= 0 && tableView.selectedRow < entries.count
+  }
+
+  @objc private func onAdd() {
+    let code = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let text = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "\t", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
+      .replacingOccurrences(of: "\r", with: " ")
+    guard !code.isEmpty, code.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 }) else {
+      statusLabel.stringValue = "编码只能包含小写英文字母（a–z）。"
+      return
+    }
+    guard !text.isEmpty else {
+      statusLabel.stringValue = "短语内容不能为空。"
+      return
+    }
+    statusLabel.stringValue = ""
+    entries.append(Entry(code: code, text: text))
+    codeField.stringValue = ""
+    textField.stringValue = ""
+    refreshUI()
+    tableView.scrollRowToVisible(entries.count - 1)
+  }
+
+  @objc private func onDelete() {
+    let row = tableView.selectedRow
+    guard row >= 0 && row < entries.count else { return }
+    entries.remove(at: row)
+    refreshUI()
+  }
+
+  @objc private func onImport() {
+    guard let src = NovaPhraseFileImporter.chooseFile(parent: tableView.window) else { return }
+    do {
+      let raw = try NovaPhraseFileImporter.decodeText(from: src)
+      let parsed = NovaPhraseFileImporter.parseLines(raw)
+      guard !parsed.entries.isEmpty else {
+        throw NovaPhraseFileImporter.ImportError.emptyValidEntries
+      }
+      let merged = appendUnique(parsed.entries)
+      refreshUI()
+      if !entries.isEmpty {
+        tableView.scrollRowToVisible(entries.count - 1)
+      }
+      statusLabel.textColor = .secondaryLabelColor
+      statusLabel.stringValue = "已导入 \(merged.added) 条（跳过 \(parsed.skipped + merged.duplicates) 条重复或无效），点「保存」生效。"
+    } catch {
+      statusLabel.textColor = .systemRed
+      statusLabel.stringValue = "导入失败：\(error.localizedDescription)"
+    }
+  }
+
+  @objc private func onCancel() {
+    savedCount = nil
+    NSApp.stopModal()
+  }
+
+  @objc private func onSave() {
+    do {
+      try save()
+      savedCount = entries.count
+      NSApp.stopModal()
+    } catch {
+      statusLabel.stringValue = "保存失败：\(error.localizedDescription)"
+    }
+  }
+
+  func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+    guard row >= 0 && row < entries.count else { return nil }
+    let id = tableColumn?.identifier ?? NSUserInterfaceItemIdentifier("cell")
+    let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTextField)
+      ?? NSTextField(labelWithString: "")
+    cell.identifier = id
+    cell.lineBreakMode = .byTruncatingTail
+    cell.stringValue = id.rawValue == "code" ? entries[row].code : entries[row].text
+    return cell
+  }
+
+  func tableViewSelectionDidChange(_ notification: Notification) {
+    deleteButton.isEnabled = tableView.selectedRow >= 0 && tableView.selectedRow < entries.count
+  }
+}
+
+// MARK: - 快捷键录制按钮与即时造短语小弹窗
+
+private final class NovaHotkeyRecorderButton: NSButton {
+  var onChange: ((NovaOptions.AddPhraseHotkey) -> Void)?
+  private var recording = false
+  private var monitor: Any?
+
+  init() {
+    super.init(frame: .zero)
+    bezelStyle = .rounded
+    target = self
+    action = #selector(toggleRecord)
+    updateTitle()
+  }
+
+  required init?(coder: NSCoder) { fatalError() }
+
+  deinit { stopRecording() }
+
+  func updateTitle() {
+    title = recording ? "请按下组合键（Esc 取消）…" : NovaOptions.addPhraseHotkey.displayString
+  }
+
+  @objc private func toggleRecord() {
+    if recording {
+      stopRecording()
+    } else {
+      startRecording()
+    }
+  }
+
+  private func startRecording() {
+    recording = true
+    updateTitle()
+    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self else { return event }
+      if event.keyCode == 53 { // Escape
+        self.stopRecording()
+        return nil
+      }
+      let mods = event.modifierFlags.intersection(NovaOptions.AddPhraseHotkey.relevantMask)
+      // 要求至少带 Control / Option / Command 之一，避免单字母劫持正常打字。
+      guard !mods.intersection([.control, .option, .command]).isEmpty else {
+        NSSound.beep()
+        return nil
+      }
+      let hk = NovaOptions.AddPhraseHotkey(keyCode: event.keyCode, modifiers: mods.rawValue)
+      self.onChange?(hk)
+      self.stopRecording()
+      return nil
+    }
+  }
+
+  private func stopRecording() {
+    recording = false
+    if let monitor {
+      NSEvent.removeMonitor(monitor)
+      self.monitor = nil
+    }
+    updateTitle()
+  }
+}
+
+enum NovaQuickAddPhrase {
+  private static var activeController: QuickAddController?
+
+  static func present(initialText: String, onSaved: @escaping (String) -> Void) {
+    activeController?.close()
+    let ctrl = QuickAddController(initialText: initialText, onSaved: { saved in
+      activeController = nil
+      onSaved(saved)
+    }, onCancel: {
+      activeController = nil
+    })
+    activeController = ctrl
+    ctrl.show()
+  }
+
+  private final class QuickAddController: NSObject, NSWindowDelegate {
+    private let panel: NSPanel
+    private let textField = NSTextField()
+    private let codeField = NSTextField()
+    private let errorLabel = NSTextField(labelWithString: "")
+    private let onSaved: (String) -> Void
+    private let onCancel: () -> Void
+
+    init(initialText: String, onSaved: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
+      self.onSaved = onSaved
+      self.onCancel = onCancel
+      self.panel = NSPanel(
+        contentRect: NSRect(x: 0, y: 0, width: 420, height: 168),
+        styleMask: [.titled, .closable],
+        backing: .buffered,
+        defer: false
+      )
+      super.init()
+      panel.title = "添加自定义短语"
+      panel.level = .floating
+      panel.delegate = self
+
+      let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 168))
+      panel.contentView = root
+
+      let l1 = NSTextField(labelWithString: "短语内容：")
+      l1.frame = NSRect(x: 16, y: 124, width: 72, height: 20)
+      root.addSubview(l1)
+
+      textField.stringValue = initialText
+      textField.frame = NSRect(x: 92, y: 122, width: 312, height: 24)
+      root.addSubview(textField)
+
+      let l2 = NSTextField(labelWithString: "自定义编码：")
+      l2.frame = NSRect(x: 16, y: 86, width: 80, height: 20)
+      root.addSubview(l2)
+
+      codeField.placeholderString = "仅小写字母（如 yx、dz），回车保存"
+      codeField.frame = NSRect(x: 92, y: 84, width: 312, height: 24)
+      root.addSubview(codeField)
+
+      errorLabel.font = .systemFont(ofSize: 11.5)
+      errorLabel.textColor = .systemRed
+      errorLabel.frame = NSRect(x: 16, y: 54, width: 388, height: 18)
+      root.addSubview(errorLabel)
+
+      let cancelBtn = NSButton(title: "取消", target: self, action: #selector(handleCancel))
+      cancelBtn.bezelStyle = .rounded
+      cancelBtn.keyEquivalent = "\u{1b}"
+      cancelBtn.frame = NSRect(x: 240, y: 14, width: 76, height: 28)
+      root.addSubview(cancelBtn)
+
+      let saveBtn = NSButton(title: "保存并上屏", target: self, action: #selector(handleSave))
+      saveBtn.bezelStyle = .rounded
+      saveBtn.keyEquivalent = "\r"
+      saveBtn.frame = NSRect(x: 324, y: 14, width: 80, height: 28)
+      root.addSubview(saveBtn)
+    }
+
+    func show() {
+      panel.center()
+      NSApp.activate(ignoringOtherApps: true)
+      panel.makeKeyAndOrderFront(nil)
+      panel.makeFirstResponder(codeField)
+    }
+
+    func close() {
+      panel.orderOut(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+      onCancel()
+    }
+
+    @objc private func handleCancel() {
+      panel.orderOut(nil)
+      onCancel()
+    }
+
+    @objc private func handleSave() {
+      let code = codeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let text = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        .replacingOccurrences(of: "\t", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+      guard !code.isEmpty, code.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 }) else {
+        errorLabel.stringValue = "编码只能包含小写英文字母（a–z）。"
+        return
+      }
+      guard !text.isEmpty else {
+        errorLabel.stringValue = "短语内容不能为空。"
+        return
+      }
+      do {
+        let fileURL = SquirrelApp.userDir.appendingPathComponent("nova_phrases.txt")
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var existing = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
+        if existing.isEmpty {
+          existing = "# Nova 自定义短语：每行「文字<Tab>编码」（编码仅限小写字母），保存后立即生效。\n"
+        } else if !existing.hasSuffix("\n") {
+          existing += "\n"
+        }
+        existing += "\(text)\t\(code)\n"
+        let tmp = fileURL.appendingPathExtension("tmp")
+        try existing.write(to: tmp, atomically: true, encoding: .utf8)
+        _ = try? FileManager.default.replaceItemAt(fileURL, withItemAt: tmp)
+        if FileManager.default.fileExists(atPath: tmp.path) {
+          try? FileManager.default.removeItem(at: fileURL)
+          try FileManager.default.moveItem(at: tmp, to: fileURL)
+        }
+        panel.orderOut(nil)
+        onSaved(text)
+      } catch {
+        errorLabel.stringValue = "保存失败：\(error.localizedDescription)"
+      }
+    }
   }
 }

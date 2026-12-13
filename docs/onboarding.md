@@ -22,7 +22,7 @@
 | `hotkeyDefaults` | 用户没设过时每个动作用的预设。 |
 | `auxFallback` | 找不到辅助码插件的码表时用的码（自然码形码）。 |
 | `steps` | 步骤，按顺序显示。 |
-| `symbolSets` | `oszq`、`ojt`、`osx`、`obq` 能上屏的全部符号。由 `scripts/guide-symbols.py` 从方案的 `symbols.yaml` 和 `lua/nova_phrases.lua` 生成，不要手改。 |
+| `symbolSets` | `commit_any_of` 的 `set` 可以引用的符号组（`{ 名字: [符号, ...] }`）。1.0.6 起日期、符号、表情改成插件，引导里不再有符号步骤，这里是空的。 |
 
 ### 步骤
 
@@ -54,7 +54,7 @@
 |---|---|---|
 | `commit_contains` | `text` | 上屏的字里有 `text`。 |
 | `commit_any_of` | `items` 或 `set` | 上屏的字里有其中任意一个；`set` 指 `symbolSets` 里的一组。 |
-| `commit_date` | | 上屏的字里有今天的日期，格式和 `orq` 出的相同：`2026-12-01`、`2026年12月1日`、`2026/12/01`、`12月1日`、`20261201`、`二〇二六年十二月一日`。 |
+| `commit_date` | | 上屏的字里有今天的日期，格式和「日期时间」插件 `orq` 出的相同：`2026-12-01`、`2026年12月1日`、`2026/12/01`、`12月1日`、`20261201`、`二〇二六年十二月一日`。 |
 | `key_while_composing` | `keys` | 输入法正在组字时（练习框里有未上屏的文字），按过其中任意一个键。`keys` 里可以写快捷键动作（`focus.next`，按用户当前的设置换成具体的键），也可以写按键（`down`、`digit`）。 |
 | `shift_tap` | | 单按过一下 Shift：按下、松开，中间没有按别的键，也没有别的修饰键。 |
 
@@ -87,7 +87,7 @@
 - 用的是校验过的那份插件（用户插件优先，坏了用内置的），和输入法读的是同一份。
 - 有音节查不到时原样显示拼音。`scripts/test-guide.sh` 检查每个内置双拼插件都能打出文案里的全部音节。
 
-辅助码：读当前辅助码插件的 `aux.tsv`（每行 `字\t码,码`），取第一个码；只查文案里用到的字。
+辅助码：读当前辅助码插件的 `codes.tsv`（每行 `字\t码,码`），取第一个码；只查文案里用到的字。
 
 ## 运行时设置（输入法 → 引导）
 
@@ -104,7 +104,7 @@
     {"id": "zrm", "name": "自然码双拼", "hint": "…", "keys": "…/plugins/zrm/keys.tsv"},
     {"id": "quanpin", "name": "全拼", "hint": "…"}
   ],
-  "aux": {"id": "aux-zrm", "name": "自然码形码", "table": "…/plugins/aux-zrm/aux.tsv"},
+  "aux": {"id": "aux-zrm", "name": "自然码形码", "table": "…/plugins/aux-zrm/codes.tsv"},
   "hotkeys": {"focus": "tab", "letter": "plain", "syllable": "alt", "resize": "brackets"},
   "options": {"english": true, "quanpin_partial": false},
   "novaExecutable": "…/Squirrel"

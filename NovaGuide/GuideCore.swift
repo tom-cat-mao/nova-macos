@@ -117,7 +117,7 @@ struct GuideContext: Codable {
   struct Aux: Codable {
     var id: String
     var name: String
-    /// 辅助码插件的 aux.tsv。
+    /// 辅助码插件的 codes.tsv。
     var table: String?
   }
 
@@ -191,7 +191,7 @@ struct GuideKeys {
   }
 }
 
-/// 辅助码：字 → 码。查当前辅助码插件的 aux.tsv（每行「字\t码,码」），查不到用 guide.json 里的自然码。
+/// 辅助码：字 → 码。查当前辅助码插件的 codes.tsv（每行「字\t码,码」），查不到用 guide.json 里的自然码。
 struct GuideAux {
   let name: String
   let codes: [String: String]
@@ -201,7 +201,7 @@ struct GuideAux {
     self.codes = codes
   }
 
-  /// 只读要用到的字，aux.tsv 有几万行。
+  /// 只读要用到的字，codes.tsv 有几万行。
   init(name: String, tsv: String, wanted: Set<String>) {
     var codes = [String: String]()
     for line in tsv.split(whereSeparator: \.isNewline) {
@@ -481,7 +481,7 @@ final class GuideProgress {
     }
   }
 
-  /// orq 出的日期（和 lua/nova_phrases.lua 的 date_texts 相同）。
+  /// commit_date 认的日期写法（和「日期时间」插件 orq 出的相同）。
   static func dateTexts(_ date: Date) -> [String] {
     let c = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: date)
     let y = c.year ?? 0, m = c.month ?? 0, d = c.day ?? 0

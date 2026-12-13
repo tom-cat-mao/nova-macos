@@ -89,6 +89,8 @@ typedef struct {
   int current;
   /* 原样的标记字段，只给界面日志用。 */
   const char* flags;
+  /* Stage-2 停顿重排实际改写了该词块（相对 Stage-1 首选）：显示克制星标 ✦。 */
+  int refined;
 } NovaUIBlock;
 
 typedef struct {
@@ -120,6 +122,10 @@ typedef struct {
    * has_letter_cursor 为 0 时按 cursor 和 letter_map 换算（清零的内容就是这样）。来自属性 nova_qp_caret，见 lua/nova_quanpin.lua。 */
   int has_letter_cursor;
   int letter_cursor;
+  /* 字母行里音节之间留空隙的位置（第几个字母之前，拼音位置），从小到大。只影响画法：
+   * 字母、光标位置和点字母的结果都不变。由 nova_ui_assemble 按引擎编码切出音节填写；为空时不留空隙。 */
+  const int* letter_breaks;
+  int letter_break_count;
 } NovaUIContent;
 
 /* ---- nova_tree 解析 ---- */
@@ -139,6 +145,8 @@ int nova_ui_letter_position(const NovaUIContent* content, int code);
 int nova_ui_code_position(const NovaUIContent* content, int letter);
 
 /* ---- 内容组装 ---- */
+
+#define NOVA_UI_HAS_PENDING_PREFIX 1
 
 /* 决定显示树还是普通列表、字母行显示什么：纯数据输入，不依赖平台。
  * 所有字符串指针可以为 NULL（等同没有这个属性）。 */
@@ -169,6 +177,8 @@ typedef struct {
   int label_count;
   /* 属性 nova_qp_caret（`拼音位置:双拼光标`），没有传 NULL。 */
   const char* prop_qp_caret;
+  /* 已暂存的带标点前文，不参与词块和按键下标。 */
+  const char* prop_pending_prefix;
 } NovaUIAssembleInput;
 
 typedef struct NovaUIContentHandle NovaUIContentHandle;

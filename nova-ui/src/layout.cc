@@ -35,6 +35,8 @@ constexpr double kRowPadding = 6;
 constexpr double kShareRow = 13;
 constexpr double kAltSpacing = 3;
 constexpr double kMaxAlts = 6;
+constexpr double kBadgeGap = 2;
+constexpr const char* kRefinedBadge = "\xE2\x9C\xA6";  // ✦
 
 struct Rect {
   double x, y, w, h;
@@ -89,6 +91,9 @@ struct Column {
   const NovaUIBlock* block;
   std::string chip, share;
   bool has_share;
+  bool refined;
+  double chip_text_width;
+  double badge_width;
   double chip_width;
   std::vector<AltCell> cells;
   int first_label;
@@ -193,7 +198,29 @@ class Layout {
     }
     const double count = static_cast<double>(letters.size());
     const double width = std::ceil(Width("m", NOVA_FONT_LETTER));
-    Rect rect = {s_.edge + s_.chip_padding, bottom_, width * count, s_.RowHeight()};
+    // 音节之间留半个字母宽的空隙（content.letter_breaks）。left[i] 是第 i 个字母的左边，left[n] 是最后一个字母的右边。
+    const double gap = std::ceil(width / 2);
+    const int n = static_cast<int>(letters.size());
+    std::vector<bool> break_before(n + 1, false);
+    int breaks = 0;
+    for (int i = 0; i < content.letter_break_count; i++) {
+      const int at = content.letter_breaks[i];
+      if (at > 0 && at < n && !break_before[at]) {
+        break_before[at] = true;
+        breaks++;
+      }
+    }
+    std::vector<double> left(n + 1, 0);
+    {
+      double x = s_.edge + s_.chip_padding;
+      for (int i = 0; i <= n; i++) {
+        if (i < n && break_before[i]) x += gap;
+        left[i] = x;
+        x += width;
+      }
+      left[n] = n > 0 ? left[n - 1] + width : left[0];
+    }
+    Rect rect = {s_.edge + s_.chip_padding, bottom_, width * count + gap * breaks, s_.RowHeight()};
     const double line = Baseline(rect, NOVA_FONT_LETTER);
     // 字母是白色，铺一块深色底，在浅色窗口上也看得见。
     AddBox(boxes_, rect.InsetBy(-s_.chip_padding, 0), s_.chip_radius, NOVA_COLOR_ALT_FILL);
@@ -204,7 +231,7 @@ class Layout {
       for (int p = from; p < to; p++) covered.insert(p);
     }
     for (size_t index = 0; index < letters.size(); index++) {
-      const double x = rect.MinX() + static_cast<double>(index) * width;
+      const double x = left[index];
       AddRun(letters[index], NOVA_FONT_LETTER, covered.count(static_cast<int>(index)) ? NOVA_COLOR_PRIMARY : NOVA_COLOR_DIM, x, line);
       // 光标落在点的字母后面：焦点按光标前一个字母算。全拼按拼音字母放光标，可以落在音节中间。
       if (content.letter_map_count > 0) {
@@ -217,15 +244,21 @@ class Layout {
       const NovaUIBlock& block = content.blocks[i];
       if (!(block.to > block.from)) continue;
       const int from = nova_ui_letter_position(&content, block.from), to = nova_ui_letter_position(&content, block.to);
-      const double x = rect.MinX() + static_cast<double>(from) * width;
-      AddBox(boxes_, {x + 1, rect.MaxY() - 5, static_cast<double>(to - from) * width - 2, 2}, 0,
+      const int f = std::min(std::max(from, 0), n), t = std::min(std::max(to, f), n);
+      const double x = left[f];
+      // 线从块的第一个字母左边画到最后一个字母右边，盖住块里的音节空隙。
+      const double span = t > f ? left[t - 1] + width - x : static_cast<double>(to - from) * width;
+      AddBox(boxes_, {x + 1, rect.MaxY() - 5, span - 2, 2}, 0,
              block.focused ? NOVA_COLOR_FOCUS : nova_ui_block_color(&block));
     }
     const int cursor_raw = content.has_letter_cursor && content.letter_map_count > 0
                                ? content.letter_cursor
                                : nova_ui_letter_position(&content, content.cursor);
     const int cursor_letter = std::min(std::max(cursor_raw, 0), static_cast<int>(letters.size()));
-    const double cursor_x = rect.MinX() + static_cast<double>(cursor_letter) * width;
+    // 光标落在音节空隙上时画在空隙正中。
+    const double cursor_x = cursor_letter > 0 && cursor_letter < n && break_before[cursor_letter]
+                                ? (left[cursor_letter - 1] + width + left[cursor_letter]) / 2
+                                : left[cursor_letter];
     AddBox(boxes_, {cursor_x - 1, rect.MinY() + 3, 2, rect.h - 6}, 1, NOVA_COLOR_FOCUS);
     right_ = std::max(right_, rect.MaxX() + s_.chip_padding);
     bottom_ += s_.RowHeight();
@@ -249,7 +282,11 @@ class Layout {
     column.index = index;
     column.block = &block;
     column.chip = block.word.text ? block.word.text : "";
-    column.chip_width = std::ceil(Width(column.chip, NOVA_FONT_BODY)) + s_.chip_padding * 2;
+    column.refined = block.refined != 0;
+    column.chip_text_width = std::ceil(Width(column.chip, NOVA_FONT_BODY));
+    column.badge_width = column.refined ? std::ceil(Width(kRefinedBadge, NOVA_FONT_LABEL)) : 0;
+    column.chip_width = column.chip_text_width + s_.chip_padding * 2 +
+                        (column.refined ? kBadgeGap + column.badge_width : 0);
     if (shows) {
       for (int i = 0; i < block.alt_count; i++) column.cells.push_back(MakeAlt(block.alts[i], first_label + i));
     }
@@ -316,8 +353,13 @@ class Layout {
     // 焦点块换底色，不用描边。
     AddBox(boxes_, rect, s_.chip_radius, column.block->focused ? NOVA_COLOR_FOCUS : nova_ui_block_color(column.block));
     AddHit(rect, NOVA_ACTION_FOCUS, column.index);
-    AddRun(column.chip, NOVA_FONT_BODY, column.block->focused ? NOVA_COLOR_BLACK : NOVA_COLOR_CHIP_TEXT,
+    const NovaUIColor chip_text_color = column.block->focused ? NOVA_COLOR_BLACK : NOVA_COLOR_CHIP_TEXT;
+    AddRun(column.chip, NOVA_FONT_BODY, chip_text_color,
            x + s_.chip_padding, Baseline(rect, NOVA_FONT_BODY));
+    if (column.refined) {
+      AddRun(kRefinedBadge, NOVA_FONT_LABEL, chip_text_color,
+             x + s_.chip_padding + column.chip_text_width + kBadgeGap, Baseline(rect, NOVA_FONT_LABEL));
+    }
     if (column.has_share) {
       const Rect row = tier.R(x, s_.ChipHeight(), column.chip_width, s_.ShareHeight());
       AddRun(column.share, NOVA_FONT_SHARE, NOVA_COLOR_SHARE,

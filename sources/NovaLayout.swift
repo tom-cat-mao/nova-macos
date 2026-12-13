@@ -44,6 +44,8 @@ struct NovaBlock: Equatable {
   let current: Int?
   // 原样的标记字段，只给界面日志用。
   let flags: String
+  // Stage-2 停顿重排实际改写了该词块：显示克制星标 ✦。
+  let refined: Bool
 
   init(_ block: NovaUIBlock) {
     from = Int(block.from)
@@ -58,6 +60,7 @@ struct NovaBlock: Equatable {
     page = block.page.map { String(cString: $0) } ?? ""
     current = block.has_current != 0 ? Int(block.current) : nil
     flags = block.flags.map { String(cString: $0) } ?? ""
+    refined = block.refined != 0
   }
 
   // nova_tree 属性：每块一行，格式见 nova_sentences.lua。解析在 nova-ui。
@@ -98,6 +101,8 @@ struct NovaContent {
   // 全拼时 letters 是拼音，而光标和词块范围是双拼编码里的位置：letterMap[编码位置] = 拼音位置。
   // 空表示 letters 就是编码。
   var letterMap = [Int]()
+  // 字母行里音节之间留空隙的位置（第几个拼音字母之前），见 nova_ui.h 的 letter_breaks。
+  var letterBreaks = [Int]()
   // 全拼的拼音光标（第几个拼音字母之前，可以在音节中间）。nil 时按 cursor 和 letterMap 换算。
   var letterCursor: Int?
   var candidates = [NovaCandidate]()
@@ -113,6 +118,7 @@ struct NovaContent {
     letters = view.letters.map { String(cString: $0) } ?? ""
     cursor = Int(view.cursor)
     letterMap = (0..<Int(view.letter_map_count)).map { Int(view.letter_map[$0]) }
+    letterBreaks = (0..<Int(view.letter_break_count)).map { Int(view.letter_breaks[$0]) }
     letterCursor = view.has_letter_cursor != 0 ? Int(view.letter_cursor) : nil
     candidates = (0..<Int(view.candidate_count)).map {
       let candidate = view.candidates[$0]
@@ -206,6 +212,7 @@ private final class NovaCContent {
   private var choices = [UnsafeMutablePointer<NovaUIChoice>]()
   private var candidates = [NovaUICandidate]()
   private var map = [Int32]()
+  private var breaks = [Int32]()
   private(set) var content = NovaUIContent()
 
   private func cString(_ string: String) -> UnsafePointer<CChar> {
@@ -229,10 +236,11 @@ private final class NovaCContent {
                          corrected: block.corrected ? 1 : 0, uncertain: block.uncertain ? 1 : 0, overview: block.overview ? 1 : 0,
                          word: choice(block.word), alts: UnsafePointer(alternatives), alt_count: Int32(block.alternatives.count),
                          page: cString(block.page), has_current: block.current == nil ? 0 : 1, current: Int32(block.current ?? 0),
-                         flags: cString(block.flags))
+                         flags: cString(block.flags), refined: block.refined ? 1 : 0)
     }
     candidates = source.candidates.map { NovaUICandidate(label: cString($0.label), text: cString($0.text), comment: cString($0.comment)) }
     map = source.letterMap.map { Int32($0) }
+    breaks = source.letterBreaks.map { Int32($0) }
     content.preedit = cString(source.preedit)
     let valid = source.selRange.location != NSNotFound
     content.sel_location = valid ? Int32(source.selRange.location) : -1
@@ -249,13 +257,17 @@ private final class NovaCContent {
     blocks.withUnsafeBufferPointer { blockBuffer in
       candidates.withUnsafeBufferPointer { candidateBuffer in
         map.withUnsafeBufferPointer { mapBuffer in
-          content.blocks = blockBuffer.baseAddress
-          content.block_count = Int32(blockBuffer.count)
-          content.candidates = candidateBuffer.baseAddress
-          content.candidate_count = Int32(candidateBuffer.count)
-          content.letter_map = mapBuffer.baseAddress
-          content.letter_map_count = Int32(mapBuffer.count)
-          return withUnsafePointer(to: &content, body)
+          breaks.withUnsafeBufferPointer { breakBuffer in
+            content.blocks = blockBuffer.baseAddress
+            content.block_count = Int32(blockBuffer.count)
+            content.candidates = candidateBuffer.baseAddress
+            content.candidate_count = Int32(candidateBuffer.count)
+            content.letter_map = mapBuffer.baseAddress
+            content.letter_map_count = Int32(mapBuffer.count)
+            content.letter_breaks = breakBuffer.baseAddress
+            content.letter_break_count = Int32(breakBuffer.count)
+            return withUnsafePointer(to: &content, body)
+          }
         }
       }
     }

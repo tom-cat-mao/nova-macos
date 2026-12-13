@@ -17,20 +17,24 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   var config: SquirrelConfig?
   var panel: NovaPanel?
   var enableNotifications = false
+  // 方案或 default.yaml 里配置的 ascii_composer/switch_key/Shift_L（nova-macos#38）。
+  private(set) var leftShiftSwitchKey: String?
   // 用户最后一次自己选的输入法。锁屏期间系统强切 ABC 不算，解锁后靠它切回 Nova。
   private var lastUserInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
-  private var screenLocked = false
+  // 正在锁屏：输入控制器透传按键，避免未启用 ABC 时锁屏密码框吞字（nova-macos#43）。
+  private(set) var isScreenLocked = false
+  // 锁屏及解锁后 1 秒内忽略输入法切换通知，避免系统强切 ABC 覆盖 lastUserInputSourceID。
+  private var ignoreInputSourceChange = false
   func applicationWillFinishLaunching(_ notification: Notification) {
     panel = NovaPanel()
     addObservers()
   }
 
-  // 双击 .novaplugin（Info.plist 里登记的 im.nova.plugin 类型）：打开设置的「插件」页，校验后导入。
+  // 双击 .novaplugin（Info.plist 里登记的 im.nova.plugin 类型）：交由 NovaPlugins.app 打开并校验导入。
   func application(_ application: NSApplication, open urls: [URL]) {
     let plugins = urls.filter { ["novaplugin", "zip"].contains($0.pathExtension.lowercased()) || $0.hasDirectoryPath }
     guard !plugins.isEmpty else { return }
-    NovaSettingsWindow.shared.show(tab: .plugins)
-    for url in plugins { NovaPluginStore.shared.importPlugin(url) }
+    NovaPluginsLauncher.open(importing: plugins)
   }
 
   func applicationWillTerminate(_ notification: Notification) {
@@ -123,6 +127,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
   }
 
   func loadSettings() {
+    leftShiftSwitchKey = loadDefaultLeftShiftSwitchKey()
     config = SquirrelConfig()
     if !config!.openBaseConfig() {
       return
@@ -140,13 +145,27 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
     }
     let schema = SquirrelConfig()
     if let panel = panel, let config = self.config {
-      if schema.open(schemaID: schemaID, baseConfig: config) && schema.has(section: "style") {
-        panel.load(config: schema)
+      if schema.open(schemaID: schemaID, baseConfig: config) {
+        leftShiftSwitchKey = schema.getString("ascii_composer/switch_key/Shift_L") ?? loadDefaultLeftShiftSwitchKey()
+        if schema.has(section: "style") {
+          panel.load(config: schema)
+        } else {
+          panel.load(config: config)
+        }
       } else {
+        leftShiftSwitchKey = loadDefaultLeftShiftSwitchKey()
         panel.load(config: config)
       }
     }
     schema.close()
+  }
+
+  // 读取 default.yaml（含 default.custom.yaml）里的 ascii_composer/switch_key/Shift_L。
+  private func loadDefaultLeftShiftSwitchKey() -> String? {
+    var defaultConfig = RimeConfig()
+    guard rimeAPI.config_open("default", &defaultConfig) else { return nil }
+    defer { _ = rimeAPI.config_close(&defaultConfig) }
+    return rimeAPI.config_get_cstring(&defaultConfig, "ascii_composer/switch_key/Shift_L").map { String(cString: $0) }
   }
 
   // prevent freezing the system
@@ -206,6 +225,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
                             object: nil, suspensionBehavior: .deliverImmediately)
     // 使用引导（NovaGuide.app）发来的：选了打法、打开设置的某一页。
     NovaGuideLauncher.observe()
+    // 插件中心（NovaPlugins.app）发来的：导入、卸载、开关或插件设置变化。
+    NovaPluginsLauncher.observe()
   }
 
   @objc func quitRequested(_: Notification) {
@@ -217,7 +238,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
       guard let self else { return }
       self.finalizeStrandedComposition()
       // 锁屏界面和密码框会强切 ABC，这种切换不是用户选的，不记。
-      if !self.screenLocked && !IsSecureEventInputEnabled() {
+      if !self.ignoreInputSourceChange && !IsSecureEventInputEnabled() {
         self.lastUserInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
       }
     }
@@ -225,16 +246,22 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, UNUser
 
   @objc func screenLocked(_: Notification) {
     DispatchQueue.main.async { [weak self] in
-      self?.screenLocked = true
+      guard let self else { return }
+      self.isScreenLocked = true
+      self.ignoreInputSourceChange = true
+      self.panel?.inputController?.clearForLockScreen()
     }
   }
 
   // 锁屏时系统切到 ABC，解锁后不会切回来。锁屏前用的是 Nova、解锁后停在 ABC，就切回 Nova。
-  // 等 1 秒再看：解锁后系统还会再发几次切换通知，等它们过去，期间仍按锁屏处理，不记。
+  // 解锁立即恢复按键处理，但等 1 秒再恢复记录 lastUserInputSourceID（解锁后系统还会发几次切换通知）。
   @objc func screenUnlocked(_: Notification) {
+    DispatchQueue.main.async { [weak self] in
+      self?.isScreenLocked = false
+    }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
       guard let self else { return }
-      self.screenLocked = false
+      self.ignoreInputSourceChange = false
       let current = SquirrelInstaller.currentInputSourceID() ?? ""
       guard current == "com.apple.keylayout.ABC",
             let mode = SquirrelInstaller.InputMode(rawValue: self.lastUserInputSourceID) else { return }

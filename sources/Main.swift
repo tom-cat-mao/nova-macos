@@ -59,6 +59,8 @@ struct SquirrelApp {
           // 原始字母行：NOVA_PREVIEW_LETTERS=字母，NOVA_PREVIEW_CURSOR=光标位置。
           content.letters = environment["NOVA_PREVIEW_LETTERS"] ?? ""
           content.cursor = Int(environment["NOVA_PREVIEW_CURSOR"] ?? "") ?? content.letters.count
+          // 音节空隙：NOVA_PREVIEW_BREAKS=2,4（第几个字母之前）。
+          content.letterBreaks = (environment["NOVA_PREVIEW_BREAKS"] ?? "").split(separator: ",").compactMap { Int($0) }
           panel.update(content)
           if let view = panel.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
             view.cacheDisplay(in: view.bounds, to: rep)
@@ -86,26 +88,26 @@ struct SquirrelApp {
           let window: NSWindow
           if args[2] == "keymap" {
             window = NovaKeymapWindow.shared.prepare()
+          } else if args[2] == "plugins" {
+            NovaPluginsLauncher.open()
+            exit(0)
           } else if args[2] == "editor" {
             // 主题编辑器，编辑「跟随系统」下当前深浅色用的那个主题（只在内存里，不存）。
             let id = NovaThemes.selection == NovaThemes.auto ? (NovaThemes.systemDark ? NovaThemes.darkID : NovaThemes.lightID) : NovaThemes.selection
             window = NovaThemeEditorWindow.prepare(theme: NovaThemes.theme(id: id).copy(), id: id)
           } else {
             let tabs: [String: NovaSettingsWindow.Tab] = ["layout": .layout, "options": .options, "appearance": .appearance,
-                                                          "plugins": .plugins, "help": .help, "advanced": .advanced, "about": .about]
+                                                          "help": .help, "advanced": .advanced, "about": .about]
             window = NovaSettingsWindow.shared.prepare(tab: tabs[args[2]] ?? .layout)
           }
-          // NOVA_PREVIEW_STATE=1：只在内存里摆出「换辅助码编译中」和插件页的状态行，看这两块的样子（不写文件、不编译）。
-          // 状态行先设一句再换一句，看改了以后画的是不是新的。
+          // NOVA_PREVIEW_STATE=1：只在内存里摆出「换辅助码编译中」，看这块的样子（不写文件、不编译）。
           if ProcessInfo.processInfo.environment["NOVA_PREVIEW_STATE"] != nil {
             let builder = NovaAuxBuilder.shared
             builder.running = true
             builder.stage = 2
             builder.fraction = 0.42
             builder.elapsed = 6
-            NovaPluginStore.shared.message = "已导入「测试方案」（双拼方案）。"
             spin(0.1)
-            NovaPluginStore.shared.message = "已删除「测试方案」。"
           }
           // 窗口要在屏幕上（工具栏才排版），设成全透明，不会在屏幕上闪一下。
           window.alphaValue = 0
@@ -114,7 +116,7 @@ struct SquirrelApp {
           if ProcessInfo.processInfo.environment["NOVA_PREVIEW_TIMING"] != nil {
             print("窗口 \(window.frame)，屏幕可用 \(window.screen?.visibleFrame ?? .zero)")
           }
-          if ProcessInfo.processInfo.environment["NOVA_PREVIEW_TIMING"] != nil && !["keymap", "editor"].contains(args[2]) {
+          if ProcessInfo.processInfo.environment["NOVA_PREVIEW_TIMING"] != nil && !["keymap", "editor", "plugins"].contains(args[2]) {
             let target = NovaSettingsWindow.shared.selectedTab
             for round in ["第一轮", "第二轮"] {
               var line = [String]()
@@ -152,6 +154,9 @@ struct SquirrelApp {
           return true
         case "--login-setup":
           installer.loginSetup()
+          return true
+        case "--ask-restart":
+          SquirrelInstaller.askRestart(log: SquirrelInstaller.installLog)
           return true
         case "--enable-input-source":
           if args.count > 2 {
@@ -279,5 +284,6 @@ Install Squirrel:
   --select-input-source [source id]     input source optional
   --finish-install                      re-register after the installer exits (run by postinstall)
   --login-setup                         enable and select Nova at first login after install
+  --ask-restart                         ask to restart now or later (opened by --finish-install)
 """
 }

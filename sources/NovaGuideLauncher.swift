@@ -17,6 +17,9 @@
 import AppKit
 
 enum NovaGuideLauncher {
+  /// 总开关。内容还有错误引导的地方，暂时关掉：装完不自动打开，菜单和设置里不放入口，
+  /// 第一次切到 Nova 时照常弹「先选输入方式」。改好后改回 true。
+  static let enabled = false
   static let bundleID = "im.nova.inputmethod.NovaSquirrel.Guide"
   static let lastVersionKey = "NovaGuideLastVersion"
   /// --login-setup 开始的时间。之后两分钟里引导随时会打开，第一次切到 Nova 时不弹选打法的设置窗口。
@@ -29,7 +32,7 @@ enum NovaGuideLauncher {
   static var executable: URL { appURL.appending(components: "Contents", "MacOS", "NovaGuide") }
   static var contextURL: URL { SquirrelApp.logDir.appending(component: "guide-context.json") }
   static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0" }
-  static var isInstalled: Bool { FileManager.default.isExecutableFile(atPath: executable.path) }
+  static var isInstalled: Bool { enabled && FileManager.default.isExecutableFile(atPath: executable.path) }
   static var isRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty }
 
   // 打开时的模式。只有 open()、afterLoginSetup 设；设置变了重写 context 时沿用文件里原来的
@@ -39,6 +42,7 @@ enum NovaGuideLauncher {
 
   /// 引导开着，或者 --login-setup 刚开始、引导马上要打开：这时不弹选打法的设置窗口（引导的第一步就是选打法）。
   static var guideOwnsFirstRun: Bool {
+    guard enabled else { return false }
     if let start = UserDefaults.standard.object(forKey: openingKey) as? Date, Date().timeIntervalSince(start) < 120 {
       return true
     }
@@ -69,7 +73,7 @@ enum NovaGuideLauncher {
     }
     var aux: [String: Any] = ["id": NovaAux.scheme, "name": NovaAux.name]
     if let plugin = store.plugin(NovaAux.scheme, type: "aux") {
-      aux["table"] = plugin.url.appendingPathComponent("aux.tsv").path
+      aux["table"] = plugin.url.appendingPathComponent("codes.tsv").path
     }
     var out: [String: Any] = [
       "mode": mode,
@@ -127,7 +131,7 @@ enum NovaGuideLauncher {
   /// 所以用 /usr/bin/open 打开，等它返回。
   static func afterLoginSetup(log: (String) -> Void) {
     guard isInstalled else {
-      log("guide: NovaGuide.app missing")
+      log(enabled ? "guide: NovaGuide.app missing" : "guide: disabled")
       return
     }
     let last = UserDefaults.standard.string(forKey: lastVersionKey)
@@ -179,9 +183,14 @@ enum NovaGuideLauncher {
       NovaOptions.layout = id
     }
     distributed.addObserver(forName: showSettings, object: nil, queue: .main) { note in
+      let tabName = note.userInfo?["tab"] as? String ?? ""
+      if tabName == "plugins" {
+        NovaPluginsLauncher.open()
+        return
+      }
       let tabs: [String: NovaSettingsWindow.Tab] = ["layout": .layout, "options": .options, "appearance": .appearance,
-                                                   "plugins": .plugins, "help": .help, "advanced": .advanced]
-      NovaSettingsWindow.shared.show(tab: tabs[note.userInfo?["tab"] as? String ?? ""] ?? .layout)
+                                                   "help": .help, "advanced": .advanced, "about": .about]
+      NovaSettingsWindow.shared.show(tab: tabs[tabName] ?? .layout)
     }
     // 引导开着时设置变了：重写 context，引导按新的打法、快捷键重新换算例子。
     let local = NotificationCenter.default

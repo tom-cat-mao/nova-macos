@@ -29,62 +29,43 @@ FORBIDDEN_NON_HOOK_EXTS = {
     ".app", ".jar", ".scpt", ".bin",
 }
 FORBIDDEN_HOOK_EXTS = FORBIDDEN_NON_HOOK_EXTS - {".lua"}
+MODEL_ONLY_EXTS = {".gguf", ".json"}
+README_MAX_BYTES = 256 * 1024
+_SCHEMA_PATH = Path(__file__).resolve().parent / "plugin_schema.json"
+_SCHEMA = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
+NOVA_VERSION = _SCHEMA["nova_version"]
 
 BANNED_LUA_APIS = [
     ("os.", re.compile(r"\bos\s*\.")),
     ("io.", re.compile(r"\bio\s*\.")),
+    ("package.", re.compile(r"\bpackage\s*\.")),
     ("require", re.compile(r"\brequire\b")),
     ("loadfile", re.compile(r"\bloadfile\b")),
     ("dofile", re.compile(r"\bdofile\b")),
     ("debug.", re.compile(r"\bdebug\s*\.")),
 ]
 
+_TYPE_DESCRIPTIONS = {
+    "shuangpin": "Double-pinyin key mapping table (two keys -> syllable).",
+    "aux": "Auxiliary shape-code table for character filtering.",
+    "table": "Shape-based input table (e.g. Wubi, Cangjie).",
+    "dict": "Custom word/phrase dictionary (lang: zh pinyin or lang: en English words).",
+    "theme": "UI appearance and color theme definition.",
+    "keymap": "Keybinding / shortcut override configuration.",
+    "phrase": "Custom quick-phrase expansion list (supports {{date}}/{{time}}/{{weekday}} templates).",
+    "hook": "Sandboxed Lua hook script (hook.lua) with Plugin API v2.",
+    "algebra": "Fuzzy/spelling algebra rules (rules.tsv) for quanpin and shuangpin.",
+    "model": "Third-party GGUF language model (model.gguf and optional tokenizer JSON).",
+    "punct": "Custom symbol and punctuation table (symbols.yaml).",
+}
+
 PLUGIN_TYPES = {
-    "shuangpin": {
-        "description": "Double-pinyin key mapping table (two keys -> syllable).",
-        "required_files": ["keys.tsv"],
-        "optional_manifest_fields": ["semicolon", "keymap", "unreachable"],
-    },
-    "aux": {
-        "description": "Auxiliary shape-code table for character filtering.",
-        "required_files": ["aux.tsv"],
-        "optional_manifest_fields": [],
-    },
-    "table": {
-        "description": "Shape-based input table (e.g. Wubi, Cangjie).",
-        "required_files": ["table.tsv"],
-        "optional_manifest_fields": ["max_code_len", "alphabet", "delimiter"],
-    },
-    "dict": {
-        "description": "Custom word/phrase dictionary with pinyin and optional weight.",
-        "required_files": ["words.tsv"],
-        "optional_manifest_fields": [],
-    },
-    "theme": {
-        "description": "UI appearance and color theme definition.",
-        "required_files": [],
-        "optional_manifest_fields": ["appearance", "colors"],
-    },
-    "keymap": {
-        "description": "Keybinding / shortcut override configuration.",
-        "required_files": [],
-        "optional_manifest_fields": ["bindings"],
-    },
-    "phrase": {
-        "description": "Custom quick-phrase expansion list.",
-        "required_files": [],
-        "optional_manifest_fields": [],
-    },
-    "hook": {
-        "description": "Sandboxed Lua hook script (hook.lua) without OS/IO/debug APIs.",
-        "required_files": ["hook.lua"],
-        "optional_manifest_fields": ["hook_point", "priority"],
-    },
-    "algebra": {
-        "description": "Fuzzy/spelling algebra rules (rules.tsv) for quanpin.",
-        "required_files": ["rules.tsv"],
-        "optional_manifest_fields": [],
-    },
+    ptype: {
+        "description": _TYPE_DESCRIPTIONS.get(ptype, ""),
+        "required_files": [spec["required_file"]],
+        "optional_manifest_fields": list(spec["extra_manifest_keys"]),
+    }
+    for ptype, spec in _SCHEMA["types"].items()
 }
 
 
@@ -109,15 +90,34 @@ def scalar(s: str) -> str:
     return s
 
 
+def split_flow_items(s: str):
+    items, buf, quote = [], [], None
+    for c in s:
+        if quote:
+            if c == quote:
+                quote = None
+            buf.append(c)
+        elif c in "\"'":
+            quote = c
+            buf.append(c)
+        elif c == ",":
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(c)
+    items.append("".join(buf))
+    return items
+
+
 def flow(s: str):
     s = s.strip()
     if s.startswith("[") and s.endswith("]"):
         inner = s[1:-1].strip()
-        return [scalar(x) for x in inner.split(",")] if inner else []
+        return [scalar(x) for x in split_flow_items(inner)] if inner else []
     if s.startswith("{") and s.endswith("}"):
         inner = s[1:-1].strip()
         out = {}
-        for part in inner.split(",") if inner else []:
+        for part in split_flow_items(inner) if inner else []:
             k, sep, v = part.partition(":")
             if not sep:
                 raise ValueError(f"Invalid flow mapping: {s}")
@@ -299,6 +299,42 @@ def check_algebra_rules(data: bytes) -> list:
     return errors
 
 
+def is_unit_open_float(s: str) -> bool:
+    if not isinstance(s, str) or not re.fullmatch(r"\d+\.\d+", s):
+        return False
+    whole, frac = s.split(".", 1)
+    return all(c == "0" for c in whole) and any(c in "123456789" for c in frac)
+
+
+def check_model_plugin(m: dict, data: bytes) -> list:
+    errors = []
+    if len(data) == 0:
+        errors.append("model.gguf: file is empty")
+    elif len(data) < 4 or data[:4] != b"GGUF":
+        errors.append("model.gguf: invalid GGUF magic header (must start with ASCII 'GGUF')")
+    if "arch" in m:
+        arch = m["arch"] if isinstance(m["arch"], str) else ""
+        if arch not in ("gpt2", "llama", "qwen2", "qwen3", "qwen35"):
+            errors.append(f"arch: must be one of 'gpt2', 'llama', 'qwen2', 'qwen3', 'qwen35', got '{arch}'")
+    if "tokenizer" in m:
+        tok = m["tokenizer"] if isinstance(m["tokenizer"], str) else ""
+        listed = m.get("files")
+        if not tok or not FILE_RE.match(tok):
+            errors.append(f"tokenizer: must be a relative filename inside the plugin, got '{tok}'")
+        elif not isinstance(listed, dict) or tok not in listed:
+            errors.append(f"tokenizer: '{tok}' is not listed in manifest 'files'")
+    if "context" in m:
+        ctx = m["context"] if isinstance(m["context"], str) else ""
+        if not re.fullmatch(r"\d+", ctx) or not any(c in "123456789" for c in ctx):
+            errors.append(f"context: must be a positive integer, got '{ctx}'")
+    for key in ("tau", "repick_tau"):
+        if key in m:
+            val = m[key] if isinstance(m[key], str) else ""
+            if not is_unit_open_float(val):
+                errors.append(f"{key}: must be a float strictly between 0 and 1, got '{val}'")
+    return errors
+
+
 def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
     errors = []
     warnings = []
@@ -336,19 +372,83 @@ def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
     if ptype not in PLUGIN_TYPES:
         errors.append(f"type '{ptype}' is not one of: {', '.join(PLUGIN_TYPES)}")
 
-    forbidden_exts = FORBIDDEN_HOOK_EXTS if ptype == "hook" else FORBIDDEN_NON_HOOK_EXTS
     for name, data in files.items():
         if not FILE_RE.match(name):
             errors.append(f"invalid filename '{name}'")
         ext = Path(name).suffix.lower()
-        if ext in forbidden_exts:
+        if ext in FORBIDDEN_NON_HOOK_EXTS and not (ptype == "hook" and name == "hook.lua"):
             errors.append(f"{name}: forbidden file extension '{ext}' for type '{ptype}'")
+        elif ext in MODEL_ONLY_EXTS and ptype != "model":
+            errors.append(f"{name}: extension '{ext}' is only allowed for type 'model'")
+        if name == "README.md":
+            if len(data) > README_MAX_BYTES:
+                errors.append(f"README.md: exceeds max size of 256 KB ({len(data)} bytes)")
+            else:
+                try:
+                    data.decode("utf-8")
+                except UnicodeDecodeError:
+                    errors.append("README.md: must be valid UTF-8")
+
+    if "settings" in m:
+        raw_settings = m.get("settings")
+        if not isinstance(raw_settings, dict) or not raw_settings:
+            errors.append("settings 应为非空映射")
+        else:
+            key_re = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+            num_re = re.compile(r"^-?\d+(\.\d+)?$")
+            for skey, spec in raw_settings.items():
+                if not key_re.fullmatch(skey):
+                    errors.append(f"settings 的键只能用字母、数字和 _：{skey}")
+                    continue
+                if not isinstance(spec, dict):
+                    errors.append(f"settings.{skey} 应为 {{...}} 映射")
+                    continue
+                stype = spec.get("type", "")
+                if stype not in ("bool", "slider", "select"):
+                    errors.append(f"settings.{skey} 的 type 只能是 bool、slider 或 select，现在是 {stype}")
+                    continue
+                if not spec.get("label", ""):
+                    errors.append(f"settings.{skey} 缺少 label")
+                if stype == "bool":
+                    dval = spec.get("default", "")
+                    if dval not in ("true", "false"):
+                        errors.append(f"settings.{skey} 的 default 只能是 true 或 false，现在是 {dval}")
+                elif stype == "slider":
+                    smin, smax, sdef = spec.get("min"), spec.get("max"), spec.get("default")
+                    vmin = float(smin) if isinstance(smin, str) and num_re.fullmatch(smin) else None
+                    vmax = float(smax) if isinstance(smax, str) and num_re.fullmatch(smax) else None
+                    vdef = float(sdef) if isinstance(sdef, str) and num_re.fullmatch(sdef) else None
+                    if vmin is None or vmax is None or vdef is None or not (vmin < vmax) or vdef < vmin or vdef > vmax:
+                        errors.append(f"settings.{skey} 的 min、max、default 应为有效数字且满足 min <= default <= max")
+                    step_raw = spec.get("step", "")
+                    if step_raw != "":
+                        vstep = float(step_raw) if isinstance(step_raw, str) and num_re.fullmatch(step_raw) else None
+                        if vstep is None or vstep <= 0:
+                            errors.append(f"settings.{skey} 的 step 应为正数，现在是 {step_raw}")
+                elif stype == "select":
+                    opts_raw = spec.get("options", "")
+                    seen_vals = set()
+                    ok = bool(opts_raw)
+                    for item in opts_raw.split("|") if opts_raw else []:
+                        ov, sep, ot = item.partition(":")
+                        ov, ot = ov.strip(), ot.strip()
+                        if not sep or not ov or not ot or ov in seen_vals:
+                            ok = False
+                            break
+                        seen_vals.add(ov)
+                    if not ok:
+                        errors.append(f"settings.{skey} 的 options 应为「值:名称|值:名称」")
+                    elif spec.get("default", "") not in seen_vals:
+                        errors.append(f"settings.{skey} 的 default 不在 options 里：{spec.get('default', '')}")
 
     if "hook.lua" in files:
         errors.extend(check_hook_lua(files["hook.lua"]))
 
     if ptype == "algebra" and "rules.tsv" in files:
         errors.extend(check_algebra_rules(files["rules.tsv"]))
+
+    if ptype == "model" and "model.gguf" in files:
+        errors.extend(check_model_plugin(m, files["model.gguf"]))
 
     if ptype in PLUGIN_TYPES:
         for req in PLUGIN_TYPES[ptype]["required_files"]:
@@ -369,15 +469,55 @@ def validate_plugin(plugin_dir: Path, fix_hashes: bool = False):
             if name not in files:
                 errors.append(f"manifest 'files' lists '{name}' which does not exist in directory")
 
+    # 以 novaplugin.py（与 Swift / C++ 三端对拍的权威校验器）为准，补齐本 CLI 未覆盖的
+    # 类型白名单、逐类型文件格式、min_nova、Windows 保留名等检查，避免「CLI 通过、导入被拒」。
+    errors.extend(e for e in _authoritative_errors(plugin_dir, warnings) if e not in errors)
     return m, errors, warnings
+
+
+def _authoritative_errors(plugin_dir: Path, warnings: list) -> list:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import novaplugin  # noqa: E402
+    finally:
+        sys.path.pop(0)
+    quanpin = Path(__file__).resolve().parent / "nova_quanpin.txt"
+    syllables = novaplugin.load_syllables(str(quanpin)) if quanpin.is_file() else None
+    files, text, errs = novaplugin.read_folder(plugin_dir)
+    if text is None:
+        return errs + ["没有 manifest.yaml"]
+    _, e2, w2 = novaplugin.check(files, text, syllables, None, plugin_dir.name)
+    warnings.extend(w for w in w2 if w not in warnings)
+    return errs + e2
 
 
 def cmd_schema(_args) -> int:
     spec = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "nova_version": NOVA_VERSION,
         "manifest_format": "YAML subset (top-level scalars, flow lists/maps, 2-space indented maps/lists)",
         "required_fields": list(REQUIRED_MANIFEST_KEYS),
-        "optional_fields": ["homepage", "source", "min_nova"],
+        "optional_fields": ["description", "homepage", "source", "min_nova", "api_version", "priority", "hook_point", "capabilities", "settings"],
+        "settings_types": {
+            "bool": "{type: bool, label: \"...\", default: true|false, hint: \"...\"}",
+            "slider": "{type: slider, label: \"...\", min: 0, max: 5, step: 0.5, default: 2.0, unit: \"秒\", hint: \"...\"}",
+            "select": "{type: select, label: \"...\", options: \"val1:标题1|val2:标题2\", default: \"val1\", hint: \"...\"}",
+        },
+        "hook_sandbox_v2": [
+            "nova.id", "nova.dir", "nova.read_file(rel)",
+            "nova.settings", "nova.get_setting(key, fallback)",
+            "nova.storage.{get,set,all}",
+            "nova.lookup(zrm_code, limit)", "nova.lookup_pinyin(py, limit)",
+            "nova.layout(ctx)", "nova.sp_to_zrm(str, lid)", "nova.sp_initial(ch, lid)", "nova.sp_keys(lid)",
+            "nova.commit_text(text)", "nova.clear_composition(ctx)",
+            "nova.request_idle(ctx, delay_ms)", "nova.is_idle(ctx)", "on_idle(ctx)",
+            "nova.set_alt_gate(opts)", "nova.alt_gate_allow(ctx)",
+            "nova.services.{register,unregister,get}",
+            "nova.tree.{blocks,add_alts,clear}",
+            "nova.now_ms()", "nova.random(m, n)",
+        ],
+        "optional_files": ["README.md"],
+        "readme_max_bytes": README_MAX_BYTES,
         "id_pattern": ID_RE.pattern,
         "reserved_ids": sorted(RESERVED_IDS),
         "banned_hook_apis": [name for name, _ in BANNED_LUA_APIS],
@@ -401,6 +541,33 @@ def cmd_validate(args) -> int:
     }
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if not errors else 1
+
+
+def _settings_defaults_lua(plugin_dir: Path) -> str:
+    """把 manifest.yaml 里 settings 的默认值转成 Lua 表字面量，供 bench 的 nova.settings 使用。"""
+    try:
+        m = parse_manifest((plugin_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "{}"
+    settings = m.get("settings") if isinstance(m, dict) else None
+    if not isinstance(settings, dict):
+        return "{}"
+    parts = []
+    for key, spec in settings.items():
+        if not isinstance(spec, dict) or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", key):
+            continue
+        kind, default = spec.get("type"), str(spec.get("default", ""))
+        if kind == "bool":
+            val = "true" if default == "true" else "false"
+        elif kind == "slider":
+            try:
+                val = repr(float(default))
+            except ValueError:
+                val = "0"
+        else:
+            val = json.dumps(default, ensure_ascii=False)
+        parts.append(f"{key} = {val}")
+    return "{" + ", ".join(parts) + "}"
 
 
 def cmd_bench(args) -> int:
@@ -428,16 +595,52 @@ if not f then
     error("compile error: " .. tostring(err))
 end
 
+-- 与运行时沙盒一致：只暴露安全子集，提供 nova API 的空实现，真正调用各 on_* 回调计时。
+local noop = function() end
+local settings_defaults = load("return " .. (arg[3] or "{}"))()
+local nova_stub = setmetatable({
+    settings = settings_defaults,
+    get_setting = function(k) return settings_defaults[k] end, storage = { get = noop, set = function() return true end, all = function() return {} end },
+    tree = { blocks = function() return {} end, add_alts = function() return false end, clear = noop },
+    services = { register = function() return true end, unregister = noop, get = function() return {} end },
+    lookup = function() return {} end, lookup_pinyin = function() return {} end,
+    layout = function() return { id = "zrm", is_quanpin = false, is_table = false, is_shuangpin = true, raw = "nihk", input = "nihk", focused = false } end,
+    sp_to_zrm = noop, sp_initial = noop, sp_keys = function() return {} end,
+    commit_text = noop, request_idle = function() return false end,
+    is_idle = function() return false end, now_ms = function() return 0 end, random = function() return 1 end,
+    set_alt_gate = noop, alt_gate_allow = function() return true end, clear_composition = noop,
+    read_file = function() return nil, "stub" end,
+}, { __index = function(_, k) error("nova." .. tostring(k) .. " 不存在（与运行时一致：调用不存在的 API 会报错并停用插件）", 2) end })
+local sandbox = { nova = nova_stub, math = math, string = string, table = table, utf8 = utf8,
+    ipairs = ipairs, pairs = pairs, next = next, tonumber = tonumber, tostring = tostring, type = type,
+    select = select, pcall = pcall, xpcall = xpcall, error = error, assert = assert }
+f = load(hook_source, "@" .. hook_path, "t", sandbox)
 local mod = f()
 local fn = nil
 if type(mod) == "table" and type(mod.func) == "function" then
     fn = mod.func
 elseif type(mod) == "function" then
     fn = mod
+elseif type(mod) == "table" then
+    local cands = { { text = "你好", comment = "", quality = 1, type = "sentence", start = 0, _end = 5 } }
+    local key = { keycode = 0x61, modifier = 0, release = function() return false end,
+        ctrl = function() return false end, alt = function() return false end,
+        shift = function() return false end, repr = function() return "a" end }
+    fn = function(_, env)
+        local c = env.engine.context
+        if mod.on_key then mod.on_key(key, c) end
+        if mod.on_translate then mod.on_translate(c.input, { start = 0, _end = #c.input }, c) end
+        if mod.on_filter then mod.on_filter(cands, c) end
+        if mod.on_commit then mod.on_commit("你好", c) end
+        if mod.on_idle then mod.on_idle(c) end
+    end
 end
 
 local mock_ctx = {
     input = "nihao",
+    caret_pos = 5,
+    is_composing = function() return true end,
+    get_commit_text = function() return "" end,
     get_property = function() return "" end,
     set_property = function() end,
     get_option = function() return false end,
@@ -462,8 +665,9 @@ local avg_ms = elapsed_ms / iters
 print(string.format("%.4f", avg_ms))
 """
     hook_source = hook_path.read_text(encoding="utf-8")
+    settings_lua = _settings_defaults_lua(plugin_dir)
     proc = subprocess.run(
-        ["lua", "-e", lua_harness, str(hook_path), str(args.iterations)],
+        ["lua", "-e", lua_harness, str(hook_path), str(args.iterations), settings_lua],
         input=hook_source,
         capture_output=True,
         text=True,

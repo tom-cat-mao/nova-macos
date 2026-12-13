@@ -5,8 +5,13 @@ librime 滤镜 `nova_lm_filter`，接在 `lua_filter@*nova_sentences` 后面。�
 做法和评测数字见 `nova_lm.cc` 开头的注释。
 
 `nova_lm/repick: true` 时，GPT-2 还会直接改首选：某块另一种写法的份额更大，就换成那种写法。
+逐字模型（Nova-1、Lite）取整句里分数最高的那句，各块照它改；句末最后一块若是词表真词，仍不让词表外的散字改写它，只有该块份额低于 `tail_release_conf`（0.02）且改写后写法的份额高于 `tail_release_alt`（0.85）时才放开。
 `nova_sentences` 冻结的块（树里的 `s` 标记：学到的切分、输入没变时原样保留的树）和用户选过的块不换；打过去但没选的词不冻结，每一键都可以重选。默认开；开了以后剩下的错很少再标橙，
 想多看到橙色提示就在 `nova.schema.yaml` 里改成 `false`。
+
+`nova_lm/display_memory: 2`（默认）是显示记忆：往后接着打字时，上一键已经显示的字除了最后 2 个音节都保持不变，
+模型对它们的另一种写法只进第一备选，份额更大时标橙，不自动改。记住的那句也一起打分，免得它被剪枝后份额读成 0。
+退格、选字、聚焦词块、`[` `]` 调边界时不记忆。设 0 回到每一键都可以改整句。
 
 重选打开时，按 `de` 打出的「的/地/得」也由 GPT-2 来定：这个音节还在最后三个音节之内时，三种写法各算一遍分，分高的显示出来。改成「地/得」只要分更高，改回「的」要高出 2 nats（GPT-2 学的网页文本习惯全写「的」）。`de` 是最后一个音节时不改成「地/得」。再往前的字保持上一键的写法，不再变。
 
@@ -14,7 +19,7 @@ librime 滤镜 `nova_lm_filter`，接在 `lua_filter@*nova_sentences` 后面。�
 
 1. `nova-lm/build.sh`：编出 `lib/rime-plugins/librime-nova-lm.dylib`。`NOVA_LM_BACKEND` 可选
    `ane`（仅 CoreML ANE）、`dual`（ANE 和 ggml CPU）或 `cpu`（仅 ggml CPU）；未设置时，有 Homebrew ggml
-   就用 `dual`，否则用 `ane`。构建需要 Homebrew 的 `boost`；`dual`/`cpu` 另需 `ggml`，并会把 CPU 后端复制到
+   就用 `dual`，否则用 `ane`。构建需要 Homebrew 的 `boost`；`dual`/`cpu` 另需 `ggml`，并会把 CPU/Metal 后端复制到
    `lib/rime-plugins/nova-lm/`；纯 `ane` 不依赖 ggml。
 2. `scripts/build-nova.sh`：按后端把插件及所需依赖放进 app，改成 `@rpath` 引用后签名。
    模型和字表也放进 app 的 `SharedSupport/nova_lm/`；本地没有时先用 `scripts/fetch-model.sh` 从

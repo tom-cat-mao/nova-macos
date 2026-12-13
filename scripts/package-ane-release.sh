@@ -68,6 +68,7 @@ for f in "$FW"/rime-plugins/*.dylib "$FW"/*.dylib \
   [ -f "$f" ] && codesign "${SIGN_ARGS[@]}" "$f"
 done
 [ -d "$APP/Contents/Helpers/NovaGuide.app" ] && codesign "${SIGN_ARGS[@]}" "$APP/Contents/Helpers/NovaGuide.app"
+[ -d "$APP/Contents/Helpers/NovaPlugins.app" ] && codesign "${SIGN_ARGS[@]}" "$APP/Contents/Helpers/NovaPlugins.app"
 codesign "${SIGN_ARGS[@]}" --entitlements "$ROOT/resources/Squirrel.entitlements" "$APP"
 codesign --verify --deep --strict "$APP"
 
@@ -88,7 +89,7 @@ pkgbuild \
 
 sed "s/VERSION/$VERSION/" "$PKGDIR/distribution.xml" > "$OUT/distribution.xml"
 PKG="$OUT/Nova-${VERSION}.pkg"
-productbuild --distribution "$OUT/distribution.xml" --package-path "$OUT" "$PKG"
+productbuild --distribution "$OUT/distribution.xml" --resources "$PKGDIR/resources" --package-path "$OUT" "$PKG"
 rm -rf "$STAGE" "$OUT/nova-component.pkg" "$OUT/distribution.xml"
 
 (cd "$OUT" && shasum -a 256 "$(basename "$PKG")" > SHA256SUMS)
