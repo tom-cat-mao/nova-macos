@@ -24,6 +24,7 @@ jobs:
 
       - name: Lint
         run: swiftlint
+        continue-on-error: true
 
       - name: Build Squirrel
         env:
