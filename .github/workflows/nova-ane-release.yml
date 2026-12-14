@@ -36,9 +36,14 @@ jobs:
       - name: Install Homebrew dependencies
         run: brew install cmake boost ggml libomp
 
-      - name: Set up Python environment for CoreML ANE conversion
+      - name: Set up Python 3.12 for CoreML ANE conversion
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install CoreML conversion Python packages
         run: |
-          python3 -m venv .scratch/ane-venv
+          python -m venv .scratch/ane-venv
           .scratch/ane-venv/bin/pip install --upgrade pip
           .scratch/ane-venv/bin/pip install "coremltools>=8.0" torch numpy
 
