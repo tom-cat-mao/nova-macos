@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -499,6 +500,7 @@ struct AneTreeLM::Impl {
     if (!head.ok) return false;
     const int n = (int)chain.size(), H = head.h, ld = 3 * D_ + 2, T = head.nout;
     for (int c : chain) {
+      if (c < 0 || c >= done_) return false;
       Node &node = nodes_[c];
       if ((int)node.e.size() != D_) return false;
       std::vector<float> &proj = node.proj[slot];
@@ -598,7 +600,13 @@ int AneTreeLM::add(int parent, int tok) {
 }
 
 float AneTreeLM::logp(int node, int tok) const {
+  if (node < 0 || node >= impl_->done_ || tok < 0 || tok >= impl_->V_) {
+    throw std::out_of_range("logp node/token");
+  }
   const Impl::Node &parent = impl_->nodes_[node];
+  if ((int)parent.h.size() < impl_->D_) {
+    throw std::out_of_range("logp node/token");
+  }
   float score = 0.0f;
   vDSP_dotpr(impl_->wte_.data() + (size_t)tok * impl_->D_, 1, parent.h.data(), 1, &score, impl_->D_);
   return score - parent.lse;

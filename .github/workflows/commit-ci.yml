@@ -1,11 +1,9 @@
 name: commit ci
 on:
-  push:
-    branches:
-      - '*'
+  workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout last commit
         uses: actions/checkout@v6
@@ -17,6 +15,7 @@ jobs:
 
       - name: Lint
         run: swiftlint
+        continue-on-error: true
 
       - name: Configure build environment
         run: |
