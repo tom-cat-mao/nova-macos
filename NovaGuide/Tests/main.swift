@@ -106,7 +106,11 @@ equal(text("zrm", hotkeys: ["focus": "bogus"]).plain("{hotkey:focus.next}"), "Ta
 equal(zrm.plain("QQ 群 {qq}"), "QQ 群 1130358110", "QQ 群号")
 equal(zrm.plain("{auxname}"), "自然码形码", "辅助码名字")
 for step in doc.steps {
-  for template in step.body + (step.tasks ?? []).map(\.text) + [step.example?.keys ?? ""] + (step.example?.then ?? []) {
+  var templates = step.body
+  templates.append(contentsOf: (step.tasks ?? []).map(\.text))
+  templates.append(step.example?.keys ?? "")
+  templates.append(contentsOf: step.example?.then ?? [])
+  for template in templates {
     expect(!zrm.plain(template).contains("{"), "\(step.id) 有没换掉的占位：\(zrm.plain(template))")
   }
 }
