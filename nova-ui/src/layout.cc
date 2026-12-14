@@ -108,16 +108,16 @@ class Layout {
     const bool letters_only = content.block_count == 0 && content.candidate_count == 0 && content.letters &&
                               *content.letters && !(content.preedit && *content.preedit);
     card_ = content.block_count == 0 && !letters_only;
-    AddPreedit(content);
+    AddPreedit(content, max_width);
     if (letters_only) {
-      AddLetters(content);
+      AddLetters(content, max_width);
     } else if (content.block_count == 0) {
       AddCandidates(content, max_width);
     } else {
       // 字母行贴着输入的文字：面板在下方时放最上面，在上方时放最下面。
-      if (!upward_) AddLetters(content);
+      if (!upward_) AddLetters(content, max_width);
       AddTree(content, max_width);
-      if (upward_) AddLetters(content);
+      if (upward_) AddLetters(content, max_width);
     }
     width_ = std::ceil(right_) + s_.edge;
     height_ = std::ceil(bottom_) + s_.edge;
@@ -161,29 +161,78 @@ class Layout {
 
   void AddHit(const Rect& rect, NovaUIActionKind action, int value) { hits_.push_back({rect.C(), action, value}); }
 
-  void AddPreedit(const NovaUIContent& content) {
+  void AddPreedit(const NovaUIContent& content, double max_width) {
     const std::string preedit = content.preedit ? content.preedit : "";
     if (preedit.empty()) return;
     const int length = nova::Utf16Length(preedit);
     const bool selected = content.sel_location >= 0 && content.sel_location + content.sel_length <= length;
-    Rect rect = {s_.edge, bottom_, 0, s_.RowHeight()};
-    RunStore store;
-    store.text = preedit;
-    store.run = {nullptr, NOVA_FONT_BODY, s_.size, selected ? NOVA_COLOR_DIM : NOVA_COLOR_PRIMARY, -1, -1,
-                 NOVA_COLOR_PRIMARY, s_.edge, Baseline(rect, NOVA_FONT_BODY)};
-    if (selected) {
-      store.run.hl_start = content.sel_location;
-      store.run.hl_end = content.sel_location + content.sel_length;
+    const double limit = max_width > 0 ? max_width - s_.edge * 2 : 0;
+    const double full_w = Width(preedit, NOVA_FONT_BODY);
+    if (limit <= 0 || full_w <= limit) {
+      Rect rect = {s_.edge, bottom_, 0, s_.RowHeight()};
+      RunStore store;
+      store.text = preedit;
+      store.run = {nullptr, NOVA_FONT_BODY, s_.size, selected ? NOVA_COLOR_DIM : NOVA_COLOR_PRIMARY, -1, -1,
+                   NOVA_COLOR_PRIMARY, s_.edge, Baseline(rect, NOVA_FONT_BODY)};
+      if (selected) {
+        store.run.hl_start = content.sel_location;
+        store.run.hl_end = content.sel_location + content.sel_length;
+      }
+      runs_.push_back(std::move(store));
+      right_ = std::max(right_, s_.edge + full_w);
+      bottom_ += s_.RowHeight();
+      if (content.block_count > 0 || content.candidate_count > 0) bottom_ += 6;
+      return;
     }
-    runs_.push_back(std::move(store));
-    right_ = std::max(right_, s_.edge + Width(preedit, NOVA_FONT_BODY));
-    bottom_ += s_.RowHeight();
+
+    // 超出可用宽度时按 UTF-8 字符折行，保持选区高亮范围准确。
+    std::vector<std::string> lines;
+    std::string cur;
+    for (size_t i = 0; i < preedit.size();) {
+      size_t n = 1;
+      unsigned char c = static_cast<unsigned char>(preedit[i]);
+      if (c >= 0xF0) n = 4; else if (c >= 0xE0) n = 3; else if (c >= 0xC0) n = 2;
+      if (i + n > preedit.size()) n = preedit.size() - i;
+      const std::string ch = preedit.substr(i, n);
+      if (!cur.empty() && Width(cur + ch, NOVA_FONT_BODY) > limit) {
+        lines.push_back(std::move(cur));
+        cur = ch;
+      } else {
+        cur += ch;
+      }
+      i += n;
+    }
+    if (!cur.empty()) lines.push_back(std::move(cur));
+
+    int utf16_pos = 0;
+    const int sel_start = content.sel_location;
+    const int sel_end = content.sel_location + content.sel_length;
+    for (const std::string& line_text : lines) {
+      const int line_len = nova::Utf16Length(line_text);
+      Rect rect = {s_.edge, bottom_, 0, s_.RowHeight()};
+      RunStore store;
+      store.text = line_text;
+      store.run = {nullptr, NOVA_FONT_BODY, s_.size, selected ? NOVA_COLOR_DIM : NOVA_COLOR_PRIMARY, -1, -1,
+                   NOVA_COLOR_PRIMARY, s_.edge, Baseline(rect, NOVA_FONT_BODY)};
+      if (selected) {
+        const int hs = std::max(sel_start, utf16_pos) - utf16_pos;
+        const int he = std::min(sel_end, utf16_pos + line_len) - utf16_pos;
+        if (he > hs) {
+          store.run.hl_start = hs;
+          store.run.hl_end = he;
+        }
+      }
+      runs_.push_back(std::move(store));
+      right_ = std::max(right_, s_.edge + Width(line_text, NOVA_FONT_BODY));
+      bottom_ += s_.RowHeight();
+      utf16_pos += line_len;
+    }
     if (content.block_count > 0 || content.candidate_count > 0) bottom_ += 6;
   }
 
-  // 原始字母一行：每块的字母下面画一条和词块同色的线，焦点块是黄色；光标是一根黄色竖线。
-  // 点一个字母，光标移到它前面。
-  void AddLetters(const NovaUIContent& content) {
+  // 原始字母一行（超长时优先按音节边界折行）：每块的字母下面画一条和词块同色的线，焦点块是黄色；
+  // 光标是一根黄色竖线。点一个字母，光标移到它前面。
+  void AddLetters(const NovaUIContent& content, double max_width) {
     const std::string letters_text = content.letters ? content.letters : "";
     if (letters_text.empty()) return;
     if (upward_) bottom_ += 6;
@@ -196,48 +245,106 @@ class Layout {
       letters.push_back(letters_text.substr(i, n));
       i += n;
     }
-    const double count = static_cast<double>(letters.size());
     const double width = std::ceil(Width("m", NOVA_FONT_LETTER));
-    // 音节之间留半个字母宽的空隙（content.letter_breaks）。left[i] 是第 i 个字母的左边，left[n] 是最后一个字母的右边。
+    // 音节之间留半个字母宽的空隙（content.letter_breaks）。
     const double gap = std::ceil(width / 2);
     const int n = static_cast<int>(letters.size());
     std::vector<bool> break_before(n + 1, false);
-    int breaks = 0;
     for (int i = 0; i < content.letter_break_count; i++) {
       const int at = content.letter_breaks[i];
-      if (at > 0 && at < n && !break_before[at]) {
-        break_before[at] = true;
-        breaks++;
-      }
+      if (at > 0 && at < n && !break_before[at]) break_before[at] = true;
     }
-    std::vector<double> left(n + 1, 0);
-    {
+
+    // 按 max_width 折行，优先在音节边界（break_before）换行；单个超长片段再按字符折行。
+    struct LetterRow {
+      int start = 0;
+      int end = 0;
+      double width = 0;
+    };
+    std::vector<LetterRow> rows;
+    const bool do_wrap = max_width > 0;
+    const double limit = do_wrap ? std::max(width, max_width - s_.edge * 2 - s_.chip_padding * 2) : 0;
+    if (!do_wrap || n == 0) {
+      rows.push_back({0, n, 0});
+    } else {
+      int cur_start = 0, cur_end = 0;
+      double cur_w = 0;
+      int chunk_start = 0;
+      while (chunk_start < n) {
+        int chunk_end = chunk_start + 1;
+        while (chunk_end < n && !break_before[chunk_end]) chunk_end++;
+        const double chunk_w = static_cast<double>(chunk_end - chunk_start) * width;
+        if (cur_end > cur_start) {
+          if (cur_w + gap + chunk_w <= limit) {
+            cur_w += gap + chunk_w;
+            cur_end = chunk_end;
+            chunk_start = chunk_end;
+            continue;
+          }
+          rows.push_back({cur_start, cur_end, cur_w});
+          cur_start = chunk_start;
+          cur_end = chunk_start;
+          cur_w = 0;
+        }
+        if (chunk_w <= limit) {
+          cur_start = chunk_start;
+          cur_end = chunk_end;
+          cur_w = chunk_w;
+        } else {
+          const int per_row = std::max(1, static_cast<int>(std::floor(limit / width)));
+          int p = chunk_start;
+          while (chunk_end - p > per_row) {
+            rows.push_back({p, p + per_row, static_cast<double>(per_row) * width});
+            p += per_row;
+          }
+          cur_start = p;
+          cur_end = chunk_end;
+          cur_w = static_cast<double>(chunk_end - p) * width;
+        }
+        chunk_start = chunk_end;
+      }
+      if (cur_end > cur_start) rows.push_back({cur_start, cur_end, cur_w});
+    }
+
+    std::vector<double> left(n + 1, s_.edge + s_.chip_padding);
+    std::vector<int> row_of(n, 0);
+    double max_row_w = 0;
+    for (int r = 0; r < static_cast<int>(rows.size()); r++) {
       double x = s_.edge + s_.chip_padding;
-      for (int i = 0; i <= n; i++) {
-        if (i < n && break_before[i]) x += gap;
+      for (int i = rows[r].start; i < rows[r].end; i++) {
+        if (i > rows[r].start && break_before[i]) x += gap;
+        row_of[i] = r;
         left[i] = x;
         x += width;
       }
-      left[n] = n > 0 ? left[n - 1] + width : left[0];
+      rows[r].width = x - (s_.edge + s_.chip_padding);
+      max_row_w = std::max(max_row_w, rows[r].width);
     }
-    Rect rect = {s_.edge + s_.chip_padding, bottom_, width * count + gap * breaks, s_.RowHeight()};
-    const double line = Baseline(rect, NOVA_FONT_LETTER);
+    if (n > 0) left[n] = left[n - 1] + width;
+
+    const double total_h = static_cast<double>(rows.size()) * s_.RowHeight();
+    Rect box_rect = {s_.edge + s_.chip_padding, bottom_, max_row_w, total_h};
     // 字母是白色，铺一块深色底，在浅色窗口上也看得见。
-    AddBox(boxes_, rect.InsetBy(-s_.chip_padding, 0), s_.chip_radius, NOVA_COLOR_ALT_FILL);
+    AddBox(boxes_, box_rect.InsetBy(-s_.chip_padding, 0), s_.chip_radius, NOVA_COLOR_ALT_FILL);
     std::set<int> covered;
     for (int i = 0; i < content.block_count; i++) {
       const int from = nova_ui_letter_position(&content, content.blocks[i].from);
       const int to = std::max(from, nova_ui_letter_position(&content, content.blocks[i].to));
       for (int p = from; p < to; p++) covered.insert(p);
     }
-    for (size_t index = 0; index < letters.size(); index++) {
+    for (int index = 0; index < n; index++) {
+      const int r = row_of[index];
+      const Rect row_rect = {s_.edge + s_.chip_padding, bottom_ + static_cast<double>(r) * s_.RowHeight(), max_row_w,
+                             s_.RowHeight()};
       const double x = left[index];
-      AddRun(letters[index], NOVA_FONT_LETTER, covered.count(static_cast<int>(index)) ? NOVA_COLOR_PRIMARY : NOVA_COLOR_DIM, x, line);
+      AddRun(letters[index], NOVA_FONT_LETTER, covered.count(index) ? NOVA_COLOR_PRIMARY : NOVA_COLOR_DIM, x,
+             Baseline(row_rect, NOVA_FONT_LETTER));
       // 光标落在点的字母后面：焦点按光标前一个字母算。全拼按拼音字母放光标，可以落在音节中间。
       if (content.letter_map_count > 0) {
-        AddHit({x, rect.MinY(), width, rect.h}, NOVA_ACTION_LETTER, static_cast<int>(index) + 1);
+        AddHit({x, row_rect.MinY(), width, row_rect.h}, NOVA_ACTION_LETTER, index + 1);
       } else {
-        AddHit({x, rect.MinY(), width, rect.h}, NOVA_ACTION_CURSOR, nova_ui_code_position(&content, static_cast<int>(index) + 1));
+        AddHit({x, row_rect.MinY(), width, row_rect.h}, NOVA_ACTION_CURSOR,
+               nova_ui_code_position(&content, index + 1));
       }
     }
     for (int i = 0; i < content.block_count; i++) {
@@ -245,23 +352,47 @@ class Layout {
       if (!(block.to > block.from)) continue;
       const int from = nova_ui_letter_position(&content, block.from), to = nova_ui_letter_position(&content, block.to);
       const int f = std::min(std::max(from, 0), n), t = std::min(std::max(to, f), n);
-      const double x = left[f];
-      // 线从块的第一个字母左边画到最后一个字母右边，盖住块里的音节空隙。
-      const double span = t > f ? left[t - 1] + width - x : static_cast<double>(to - from) * width;
-      AddBox(boxes_, {x + 1, rect.MaxY() - 5, span - 2, 2}, 0,
-             block.focused ? NOVA_COLOR_FOCUS : nova_ui_block_color(&block));
+      if (t <= f) continue;
+      const int first_r = row_of[f], last_r = row_of[t - 1];
+      const NovaUIColor color = block.focused ? NOVA_COLOR_FOCUS : nova_ui_block_color(&block);
+      for (int r = first_r; r <= last_r; r++) {
+        const int seg_f = std::max(f, rows[r].start);
+        const int seg_t = std::min(t, rows[r].end);
+        if (seg_t <= seg_f) continue;
+        const double x = left[seg_f];
+        // 线从块的第一个字母左边画到最后一个字母右边，盖住块里的音节空隙。
+        const double span = left[seg_t - 1] + width - x;
+        const double row_max_y = bottom_ + static_cast<double>(r + 1) * s_.RowHeight();
+        AddBox(boxes_, {x + 1, row_max_y - 5, span - 2, 2}, 0, color);
+      }
     }
     const int cursor_raw = content.has_letter_cursor && content.letter_map_count > 0
                                ? content.letter_cursor
                                : nova_ui_letter_position(&content, content.cursor);
-    const int cursor_letter = std::min(std::max(cursor_raw, 0), static_cast<int>(letters.size()));
-    // 光标落在音节空隙上时画在空隙正中。
-    const double cursor_x = cursor_letter > 0 && cursor_letter < n && break_before[cursor_letter]
-                                ? (left[cursor_letter - 1] + width + left[cursor_letter]) / 2
-                                : left[cursor_letter];
-    AddBox(boxes_, {cursor_x - 1, rect.MinY() + 3, 2, rect.h - 6}, 1, NOVA_COLOR_FOCUS);
-    right_ = std::max(right_, rect.MaxX() + s_.chip_padding);
-    bottom_ += s_.RowHeight();
+    const int cursor_letter = std::min(std::max(cursor_raw, 0), n);
+    int cursor_row = 0;
+    double cursor_x = s_.edge + s_.chip_padding;
+    if (n > 0) {
+      if (cursor_letter == n) {
+        cursor_row = row_of[n - 1];
+        cursor_x = left[n - 1] + width;
+      } else if (cursor_letter == 0) {
+        cursor_row = 0;
+        cursor_x = left[0];
+      } else {
+        cursor_row = row_of[cursor_letter];
+        // 光标落在同行音节空隙上时画在空隙正中。
+        if (cursor_row == row_of[cursor_letter - 1] && break_before[cursor_letter]) {
+          cursor_x = (left[cursor_letter - 1] + width + left[cursor_letter]) / 2;
+        } else {
+          cursor_x = left[cursor_letter];
+        }
+      }
+    }
+    const double cursor_top = bottom_ + static_cast<double>(cursor_row) * s_.RowHeight();
+    AddBox(boxes_, {cursor_x - 1, cursor_top + 3, 2, s_.RowHeight() - 6}, 1, NOVA_COLOR_FOCUS);
+    right_ = std::max(right_, box_rect.MaxX() + s_.chip_padding);
+    bottom_ += total_h;
     if (!upward_) bottom_ += 6;
   }
 

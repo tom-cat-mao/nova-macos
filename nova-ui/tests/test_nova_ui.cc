@@ -5,6 +5,7 @@
 #include <fstream>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -838,6 +839,128 @@ static void TestLetterBreaks() {
   nova_ui_tree_free(t);
 }
 
+static void TestLongLettersAndPreeditWrap() {
+  // 1. 极端长句：编码区在 max_width 内优先按音节边界折行，不超出 max_width，光标和点击热区均落在对应行。
+  // FakeMeasure 下 NOVA_FONT_LETTER 字母宽 8，gap 4；edge=10，chip_padding=8。
+  // max_width = 120 -> inner limit = 120 - 20 - 16 = 84；
+  // 10 个 2 字母音节（每音节宽 16，空隙 4）：一行最多放 4 个音节（16*4 + 4*3 = 76 <= 84，5 个需 96 > 84）-> 折成 3 行（4+4+2）。
+  std::string tree;
+  std::string code;
+  std::vector<int> br;
+  for (int i = 0; i < 10; i++) {
+    if (i > 0) br.push_back(i * 2);
+    code += "ni";
+    tree += Line(i == 9 ? "0f" : "0", i * 2, i * 2 + 2, "ni", "你");
+  }
+  NovaUITree* t = nova_ui_tree_parse(tree.c_str());
+  NovaUIContent c = ContentFromTree(t);
+  c.letters = code.c_str();
+  c.letter_breaks = br.data();
+  c.letter_break_count = static_cast<int>(br.size());
+  c.cursor = static_cast<int>(code.size());
+  {
+    Laid L(c, 15, false, false, 120, false);
+    CHECK(L.v->width <= 120.0);
+    // 统计字母行的不同基线数（应折成 3 行）
+    std::set<int> letter_ys;
+    for (int i = 0; i < L.v->run_count; i++) {
+      if (L.v->runs[i].font == NOVA_FONT_LETTER) {
+        letter_ys.insert(static_cast<int>(std::round(L.v->runs[i].baseline)));
+        CHECK(L.v->runs[i].x + 8.0 <= 120.0 - 10.0);
+      }
+    }
+    CHECK(letter_ys.size() == 3);
+    // 光标在末尾（第 3 行第 2 个音节右缘）
+    bool found_cursor = false;
+    for (int i = 0; i < L.v->box_count; i++) {
+      const NovaUIBox& b = L.v->boxes[i];
+      if (b.color == NOVA_COLOR_FOCUS && b.radius == 1 && b.rect.width == 2.0) {
+        found_cursor = true;
+        CHECK(b.rect.x > 18.0);
+        CHECK(b.rect.x < 120.0);
+        // 第 3 行：row=2 -> top = edge(10) + 2*row_h(23) + 3 = 59
+        CHECK_NEAR(b.rect.y, 10.0 + 2 * 23.0 + 3.0);
+      }
+    }
+    CHECK(found_cursor);
+    // 字母热区覆盖全部 20 个字母且分布在 3 个不同 y 上
+    std::set<int> hit_ys;
+    int cursor_hits = 0;
+    for (int i = 0; i < L.v->hit_count; i++) {
+      if (L.v->hits[i].action == NOVA_ACTION_CURSOR) {
+        cursor_hits++;
+        hit_ys.insert(static_cast<int>(std::round(L.v->hits[i].rect.y)));
+      }
+    }
+    CHECK(cursor_hits == 20);
+    CHECK(hit_ys.size() == 3);
+  }
+  {
+    // upward=true 时编码区放最底部且不超宽
+    Laid L(c, 15, false, false, 120, true);
+    CHECK(L.v->width <= 120.0);
+    // 背景深色底盒高度应为 3 行高（3 * 23 = 69）
+    bool found_bg = false;
+    for (int i = 0; i < L.v->box_count; i++) {
+      if (L.v->boxes[i].color == NOVA_COLOR_ALT_FILL && L.v->boxes[i].rect.height >= 68.0) found_bg = true;
+    }
+    CHECK(found_bg);
+  }
+  nova_ui_tree_free(t);
+
+  // 2. 单个跨行多音节词块：下划线在每一行独立绘制，不超出 max_width。
+  {
+    std::string big_tree = Line("0", 0, 12, "wodenitament", "我们你们他们");
+    NovaUITree* tb = nova_ui_tree_parse(big_tree.c_str());
+    NovaUIContent cb = ContentFromTree(tb);
+    cb.letters = "wodenitament";
+    int br2[] = {2, 4, 6, 8, 10};
+    cb.letter_breaks = br2;
+    cb.letter_break_count = 5;
+    cb.cursor = 12;
+    Laid L(cb, 15, false, false, 100, false);
+    CHECK(L.v->width <= 100.0);
+    int underline_segs = 0;
+    for (int i = 0; i < L.v->box_count; i++) {
+      const NovaUIBox& b = L.v->boxes[i];
+      if (b.rect.height == 2.0 && b.radius == 0.0) {
+        underline_segs++;
+        CHECK(b.rect.x + b.rect.width <= 100.0);
+      }
+    }
+    CHECK(underline_segs >= 2);
+    nova_ui_tree_free(tb);
+  }
+
+  // 3. 无音节空隙的超长英文串：按字符折行不超宽。
+  {
+    NovaUIContent ce = {};
+    ce.letters = "abcdefghijklmnopqrstuvwxyz0123456789";
+    ce.cursor = 36;
+    Laid L(ce, 15, false, false, 120, false);
+    CHECK(L.v->width <= 120.0);
+    std::set<int> ys;
+    for (int i = 0; i < L.v->run_count; i++) ys.insert(static_cast<int>(std::round(L.v->runs[i].baseline)));
+    CHECK(ys.size() >= 3);
+  }
+
+  // 4. 超长 preedit（无 letters 时）：按字符折行且保留选区高亮范围。
+  {
+    NovaUIContent cp = {};
+    cp.preedit = "abcdefghijklmnopqrstuvwxyz";
+    cp.sel_location = 5;
+    cp.sel_length = 15;
+    Laid L(cp, 15, false, false, 120, false);
+    CHECK(L.v->width <= 120.0);
+    CHECK(L.v->run_count >= 2);
+    int total_hl = 0;
+    for (int i = 0; i < L.v->run_count; i++) {
+      if (L.v->runs[i].hl_end > L.v->runs[i].hl_start) total_hl += (L.v->runs[i].hl_end - L.v->runs[i].hl_start);
+    }
+    CHECK(total_hl == 15);
+  }
+}
+
 int main() {
   TestParse();
   TestPalette();
@@ -848,6 +971,7 @@ int main() {
   TestLayoutOverviewAndPage();
   TestLayoutLetters();
   TestLetterBreaks();
+  TestLongLettersAndPreeditWrap();
   TestLayoutList();
   TestTheme();
   TestThemeFiles();
