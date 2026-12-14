@@ -1,12 +1,6 @@
 name: release ci
 on:
-  push:
-    tags:
-      - '*'
-    branches:
-      - master
   workflow_dispatch:
-
 jobs:
   build:
     runs-on: macos-15-intel
