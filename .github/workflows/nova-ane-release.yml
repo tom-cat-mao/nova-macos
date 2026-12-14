@@ -1,0 +1,163 @@
+name: Nova ANE Dual Release
+
+on:
+  push:
+    tags:
+      - 'v*-ane*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. v1.0.6.1-ane-dual; defaults to v<CFBundleVersion>-ane-dual)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark release as prerelease'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NOVA_LM_BACKEND: dual
+      NOVA_BUNDLE_ANE_MODEL: '0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Install Homebrew dependencies
+        run: brew install cmake boost ggml libomp
+
+      - name: Set up Python environment for CoreML ANE conversion
+        run: |
+          python3 -m venv .scratch/ane-venv
+          .scratch/ane-venv/bin/pip install --upgrade pip
+          .scratch/ane-venv/bin/pip install "coremltools>=8.0" torch numpy
+
+      - name: Bootstrap Rime and Sparkle dependencies
+        env:
+          SQUIRREL_BUNDLED_RECIPES: ''
+        run: bash ./action-install.sh
+
+      - name: Download Wanxiang dictionary and GPT-2 base model
+        run: |
+          bash scripts/wanxiang/setup-wanxiang.sh
+          NOVA_LM_BACKEND=cpu bash scripts/fetch-model.sh
+
+      - name: Convert GPT-2 GGUF to CoreML ANE model
+        run: |
+          .scratch/ane-venv/bin/python nova-lm/tools/gguf_to_coreml.py \
+            --gguf nova-lm/model/gpt2.gguf --out-dir nova-lm/model
+
+      - name: Run nova-lm unit tests
+        run: |
+          clang++ -std=c++17 nova-lm/test_beam_policy.cc -o /tmp/test_beam_policy
+          /tmp/test_beam_policy
+          clang++ -std=c++17 -fobjc-arc nova-lm/test_ane_tree_lm.cc nova-lm/ane_tree_lm.mm \
+            -framework Foundation -framework CoreML -framework Accelerate -o /tmp/test_ane_tree_lm
+          /tmp/test_ane_tree_lm nova-lm/model/gpt2_ane.mlmodelc 50
+          rm -f /tmp/test_beam_policy /tmp/test_ane_tree_lm
+
+      - name: Build Nova dual-backend app
+        run: bash scripts/build-nova.sh
+
+      - name: Package installer and ANE model archive
+        id: pkg
+        run: |
+          APP="build-release/Build/Products/Release/Squirrel.app"
+          BASE_VER=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP/Contents/Info.plist")
+          RELEASE_VER="${BASE_VER}-ane-dual"
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+              TAG="${{ github.ref_name }}"
+            else
+              TAG="v${RELEASE_VER}"
+            fi
+          fi
+
+          NOVA_RELEASE_VERSION="$RELEASE_VER" bash scripts/package-nova.sh
+
+          ANE_TAR="build-release/nova-ane-model-${BASE_VER}.tar.gz"
+          tar -C nova-lm/model -czf "$ANE_TAR" gpt2_ane.mlmodelc gpt2_ane_aux.bin
+
+          (cd build-release && shasum -a 256 "Nova-${RELEASE_VER}.pkg" "nova-ane-model-${BASE_VER}.tar.gz" > SHA256SUMS)
+          ls -lh build-release/*.pkg build-release/*.tar.gz build-release/SHA256SUMS
+
+          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "release_ver=${RELEASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "pkg_path=build-release/Nova-${RELEASE_VER}.pkg" >> "$GITHUB_OUTPUT"
+          echo "ane_tar_path=${ANE_TAR}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-${{ steps.pkg.outputs.release_ver }}
+          path: |
+            ${{ steps.pkg.outputs.pkg_path }}
+            ${{ steps.pkg.outputs.ane_tar_path }}
+            build-release/SHA256SUMS
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        run: |
+          TAG="${{ steps.pkg.outputs.tag }}"
+          BASE_VER="${{ steps.pkg.outputs.base_ver }}"
+          RELEASE_VER="${{ steps.pkg.outputs.release_ver }}"
+
+          NOTES=$(cat <<EOF
+          ## Nova ${RELEASE_VER}（Apple Silicon ANE + ggml 双后端版）
+
+          基于上游 \`nova-ime/nova-macos\` \`v${BASE_VER}\`（含长句编码区自动折行修复），合入 Apple Silicon CoreML ANE + ggml 双后端支持。
+
+          ### 产物说明
+          - **\`Nova-${RELEASE_VER}.pkg\`**：主安装包（内置 \`dual\` 双后端插件与基础 \`gpt2.gguf\` 模型，**默认不强制塞入 151 MB ANE 权重**，开箱即用 CPU/Metal 后端；若检测到 ANE 权重则自动启用 ANE 加速）。
+          - **\`nova-ane-model-${BASE_VER}.tar.gz\`**：可选 CoreML ANE 权重包（含 \`gpt2_ane.mlmodelc\` 与 \`gpt2_ane_aux.bin\`，适用于 macOS 15+ Apple Silicon）。
+          - **\`SHA256SUMS\`**：上述产物的 SHA-256 校验文件。
+
+          ### 启用 ANE 加速（macOS 15+ Apple Silicon）
+          安装 \`Nova-${RELEASE_VER}.pkg\` 后，将 ANE 权重解压到用户目录即可自动切换至 ANE 后端：
+          \`\`\`sh
+          mkdir -p ~/Library/NovaSquirrel/nova_lm
+          tar -xzf nova-ane-model-${BASE_VER}.tar.gz -C ~/Library/NovaSquirrel/nova_lm
+          \`\`\`
+          然后重新部署 Nova（或在状态栏菜单点击「重新部署」）。
+
+          ### 签名说明
+          本产物由 GitHub Actions (\`macos-15\`) 自动编译并使用 ad-hoc 签名，未经过 Apple Developer ID 公证。若首次安装遇到拦截，请在「系统设置 → 隐私与安全性」中允许打开，或对安装包目录执行允许操作。
+          EOF
+          )
+
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "${{ steps.pkg.outputs.pkg_path }}" \
+              "${{ steps.pkg.outputs.ane_tar_path }}" \
+              build-release/SHA256SUMS \
+              --clobber
+            gh release edit "$TAG" \
+              --title "Nova ${RELEASE_VER} (Apple Silicon ANE + ggml 双后端版)" \
+              --notes "$NOTES"
+          else
+            gh release create "$TAG" \
+              "${{ steps.pkg.outputs.pkg_path }}" \
+              "${{ steps.pkg.outputs.ane_tar_path }}" \
+              build-release/SHA256SUMS \
+              --title "Nova ${RELEASE_VER} (Apple Silicon ANE + ggml 双后端版)" \
+              --notes "$NOTES" \
+              --target "${{ github.sha }}" \
+              $PRERELEASE_FLAG
+          fi

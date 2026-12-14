@@ -7,12 +7,13 @@
 # 公证：设了 NOVA_NOTARY_PROFILE（xcrun notarytool store-credentials 存的名字）就提交公证并装订。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT/build-release/Build/Products/Release/Squirrel.app"
-OUT="$ROOT/build-release"
+APP="${NOVA_APP_PATH:-$ROOT/build-release/Build/Products/Release/Squirrel.app}"
+OUT="${NOVA_OUT_DIR:-$ROOT/build-release}"
 PKGDIR="$ROOT/package/nova"
 [ -d "$APP" ] || { echo "没有构建产物，先运行 scripts/build-nova.sh: $APP"; exit 1; }
 
-VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP/Contents/Info.plist")
+BASE_VER=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP/Contents/Info.plist")
+RELEASE_VERSION="${NOVA_RELEASE_VERSION:-$BASE_VER}"
 STAGE="$OUT/pkgroot"
 rm -rf "$STAGE" "$OUT/nova-component.pkg"
 mkdir -p "$STAGE"
@@ -27,16 +28,16 @@ pkgbuild \
   --root "$STAGE" \
   --component-plist "$PKGDIR/component.plist" \
   --identifier im.nova.inputmethod.NovaSquirrel \
-  --version "$VERSION" \
+  --version "$BASE_VER" \
   --install-location "/Library/Input Methods" \
   --scripts "$PKGDIR/scripts" \
   --compression latest --min-os-version 13.0 \
   "$OUT/nova-component.pkg"
 
-sed "s/VERSION/$VERSION/" "$PKGDIR/distribution.xml" > "$OUT/distribution.xml"
-IDENTITY="${NOVA_INSTALLER_IDENTITY:-$(security find-identity -v \
-  | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' | head -1)}"
-PKG="$OUT/Nova-$VERSION.pkg"
+sed "s/VERSION/$RELEASE_VERSION/" "$PKGDIR/distribution.xml" > "$OUT/distribution.xml"
+IDENTITY="${NOVA_INSTALLER_IDENTITY:-$(security find-identity -v 2>/dev/null \
+  | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' | head -1 || true)}"
+PKG="$OUT/Nova-$RELEASE_VERSION.pkg"
 SIGN=()
 if [ -n "$IDENTITY" ]; then SIGN=(--sign "$IDENTITY" --timestamp); else echo "没有 Developer ID Installer 证书，安装包不签名。"; fi
 productbuild --distribution "$OUT/distribution.xml" --resources "$PKGDIR/resources" --package-path "$OUT" ${SIGN[@]+"${SIGN[@]}"} "$PKG"

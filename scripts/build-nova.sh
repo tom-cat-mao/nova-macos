@@ -62,12 +62,15 @@ cp "$LM/charmap.tsv" "$SS/nova_lm/"
 if [ "${NOVA_LM_BACKEND:-}" != "ane" ] && [ -f "$LM/gpt2.gguf" ]; then
   cp "$LM/gpt2.gguf" "$SS/nova_lm/"
 fi
-if [ -d "$LM/gpt2_ane.mlmodelc" ] && [ -f "$LM/gpt2_ane_aux.bin" ]; then
-  cp -R "$LM/gpt2_ane.mlmodelc" "$SS/nova_lm/"
-  cp "$LM/gpt2_ane_aux.bin" "$SS/nova_lm/"
-elif [ "${NOVA_LM_BACKEND:-}" = "ane" ]; then
-  echo "NOVA_LM_BACKEND=ane 需要 $LM/gpt2_ane.mlmodelc 和 $LM/gpt2_ane_aux.bin（运行 nova-lm/tools/gguf_to_coreml.py 生成）。" >&2
-  exit 1
+# 默认不把 151 MB ANE 权重打进基础包；仅在显式开启 NOVA_BUNDLE_ANE_MODEL=1 或 NOVA_LM_BACKEND=ane 时打包。
+if [ "${NOVA_BUNDLE_ANE_MODEL:-0}" = "1" ] || [ "${NOVA_LM_BACKEND:-}" = "ane" ]; then
+  if [ -d "$LM/gpt2_ane.mlmodelc" ] && [ -f "$LM/gpt2_ane_aux.bin" ]; then
+    cp -R "$LM/gpt2_ane.mlmodelc" "$SS/nova_lm/"
+    cp "$LM/gpt2_ane_aux.bin" "$SS/nova_lm/"
+  else
+    echo "需要 $LM/gpt2_ane.mlmodelc 和 $LM/gpt2_ane_aux.bin（运行 nova-lm/tools/gguf_to_coreml.py 生成）。" >&2
+    exit 1
+  fi
 fi
 # 预先编好词库（SharedSupport/build），用户第一次切到 Nova 时不用等编译。--build 在当前目录里部署，
 # 会顺手写下 installation.yaml、user.yaml，不随 app 分发。
@@ -137,8 +140,8 @@ if [ -f "$PLUG" ]; then
   fi
   codesign --force --sign - --entitlements resources/Squirrel.entitlements "$APP"
 fi
-IDENTITY="${NOVA_SIGN_IDENTITY:-$(security find-identity -v -p codesigning \
-  | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)}"
+IDENTITY="${NOVA_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
+  | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1 || true)}"
 if [ -z "$IDENTITY" ]; then
   echo "没有 Developer ID 证书，保留 ad-hoc 签名。"
   exit 0

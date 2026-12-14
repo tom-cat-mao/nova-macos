@@ -6,13 +6,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BASE_APP="${NOVA_BASE_APP:-/Library/Input Methods/NovaSquirrel.app}"
+BASE_APP="${NOVA_BASE_APP:-$ROOT/build-release/Build/Products/Release/Squirrel.app}"
 LM="${NOVA_LM_DIR:-$ROOT/nova-lm/model}"
-OUT="$ROOT/build-release"
+OUT="${NOVA_OUT_DIR:-$ROOT/build-release}"
 STAGE="$OUT/pkgroot"
 PKGDIR="$ROOT/package/nova"
 
-[ -d "$BASE_APP" ] || { echo "找不到基准 App: $BASE_APP" >&2; exit 1; }
+[ -d "$BASE_APP" ] || { echo "找不到构建产物（先运行 scripts/build-nova.sh，或设置 NOVA_BASE_APP）: $BASE_APP" >&2; exit 1; }
 [ -d "$LM/gpt2_ane.mlmodelc" ] && [ -f "$LM/gpt2_ane_aux.bin" ] || {
   echo "缺少 ANE 模型，请先运行 nova-lm/tools/gguf_to_coreml.py 生成 $LM/gpt2_ane.mlmodelc 和 gpt2_ane_aux.bin" >&2
   exit 1
@@ -20,7 +20,9 @@ PKGDIR="$ROOT/package/nova"
 
 # 1. 使用基准 App 的 librime.1.dylib 编译纯 ANE 插件
 mkdir -p "$ROOT/lib/rime-plugins"
-cp "$BASE_APP/Contents/Frameworks/librime.1.dylib" "$ROOT/lib/librime.1.dylib"
+if [ -n "${NOVA_BASE_APP:-}" ] || [ ! -f "$ROOT/lib/librime.1.dylib" ]; then
+  cp "$BASE_APP/Contents/Frameworks/librime.1.dylib" "$ROOT/lib/librime.1.dylib"
+fi
 NOVA_LM_BACKEND=ane bash "$ROOT/nova-lm/build.sh"
 
 # 2. 组装纯 ANE 版 NovaSquirrel.app
@@ -88,8 +90,16 @@ pkgbuild \
   "$OUT/nova-component.pkg"
 
 sed "s/VERSION/$VERSION/" "$PKGDIR/distribution.xml" > "$OUT/distribution.xml"
+INST_IDENTITY="${NOVA_INSTALLER_IDENTITY:-$(security find-identity -v 2>/dev/null \
+  | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' | head -1 || true)}"
 PKG="$OUT/Nova-${VERSION}.pkg"
-productbuild --distribution "$OUT/distribution.xml" --resources "$PKGDIR/resources" --package-path "$OUT" "$PKG"
+INST_SIGN=()
+if [ -n "$INST_IDENTITY" ]; then
+  INST_SIGN=(--sign "$INST_IDENTITY" --timestamp)
+else
+  echo "没有 Developer ID Installer 证书，安装包不签名。"
+fi
+productbuild --distribution "$OUT/distribution.xml" --resources "$PKGDIR/resources" --package-path "$OUT" ${INST_SIGN[@]+"${INST_SIGN[@]}"} "$PKG"
 rm -rf "$STAGE" "$OUT/nova-component.pkg" "$OUT/distribution.xml"
 
 (cd "$OUT" && shasum -a 256 "$(basename "$PKG")" > SHA256SUMS)
